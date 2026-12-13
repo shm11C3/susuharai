@@ -1,8 +1,8 @@
 //! Parallel directory scanner that builds a size tree.
 //!
 //! A file with several hard links (common in pnpm stores and package
-//! caches) is counted once: its size goes to the first link the scan meets
-//! in tree order, and the other links count 0 bytes. On Windows only files
+//! caches) is counted once: its size goes to the link with the smallest
+//! path, and the other links count 0 bytes. On Windows only files
 //! of 64 KiB or more are checked, which keeps the scan as fast as before.
 
 use std::collections::{HashMap, HashSet};
@@ -73,8 +73,8 @@ pub fn scan(root: &Path) -> std::io::Result<ScanResult> {
         leaf(root.to_path_buf(), &meta, &mut found)
     };
     if !found.links.is_empty() {
-        let ids: HashMap<PathBuf, FileId> = found.links.into_iter().collect();
-        count_links_once(&mut node, &ids, &mut HashSet::new());
+        let others = links_after_the_first(found.links);
+        count_links_once(&mut node, &others);
     }
     Ok(ScanResult {
         root: node,
@@ -133,17 +133,33 @@ const fn hard_link_id(_path: &Path, _meta: &std::fs::Metadata) -> Option<FileId>
     None
 }
 
-/// Zeroes every link of a file after the first in tree order, then fixes
-/// the directory sizes and order above them. Returns the node's new size.
-fn count_links_once(
-    node: &mut Node,
-    ids: &HashMap<PathBuf, FileId>,
-    seen: &mut HashSet<FileId>,
-) -> u64 {
+/// The links that should count 0 bytes: for each file, every link except
+/// the one with the smallest path. Choosing by path, not by where the scan
+/// met it, keeps the owner the same when unrelated files change.
+fn links_after_the_first(links: Vec<(PathBuf, FileId)>) -> HashSet<PathBuf> {
+    let mut owner: HashMap<FileId, PathBuf> = HashMap::new();
+    for (path, id) in &links {
+        owner
+            .entry(*id)
+            .and_modify(|o| {
+                if path < o {
+                    o.clone_from(path);
+                }
+            })
+            .or_insert_with(|| path.clone());
+    }
+    links
+        .into_iter()
+        .filter(|(path, id)| owner.get(id) != Some(path))
+        .map(|(path, _)| path)
+        .collect()
+}
+
+/// Zeroes the links in `others`, then fixes the directory sizes and order
+/// above them. Returns the node's new size.
+fn count_links_once(node: &mut Node, others: &HashSet<PathBuf>) -> u64 {
     if !node.is_dir {
-        if let Some(id) = ids.get(&node.path)
-            && !seen.insert(*id)
-        {
+        if others.contains(&node.path) {
             node.size = 0;
         }
         return node.size;
@@ -151,7 +167,7 @@ fn count_links_once(
     node.size = node
         .children
         .iter_mut()
-        .map(|c| count_links_once(c, ids, seen))
+        .map(|c| count_links_once(c, others))
         .sum();
     node.children.sort_by_key(|c| std::cmp::Reverse(c.size));
     node.size
@@ -288,6 +304,36 @@ mod tests {
         let sizes: Vec<u64> = result.root.children.iter().map(|c| c.size).collect();
         assert_eq!(sizes.iter().sum::<u64>(), 100_010, "{sizes:?}");
         assert_eq!(result.root.file_count, 3, "every link is still a file");
+    }
+
+    #[test]
+    fn the_same_link_keeps_a_shared_file_when_other_files_change() {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir.path().join("a/shared.bin"), 100_000);
+        fs::create_dir_all(dir.path().join("b")).unwrap();
+        fs::hard_link(
+            dir.path().join("a/shared.bin"),
+            dir.path().join("b/shared.bin"),
+        )
+        .unwrap();
+        write(&dir.path().join("a/one.bin"), 1);
+        let size_of = |result: &ScanResult, name: &str| {
+            result
+                .root
+                .children
+                .iter()
+                .find(|c| c.path.ends_with(name))
+                .map(|c| c.size)
+                .unwrap()
+        };
+
+        let before = scan(dir.path()).unwrap();
+        write(&dir.path().join("b/two.bin"), 2);
+        let after = scan(dir.path()).unwrap();
+
+        assert_eq!(size_of(&before, "a"), 100_001);
+        assert_eq!(size_of(&after, "a"), 100_001, "a keeps the shared file");
+        assert_eq!(size_of(&after, "b"), 2);
     }
 
     #[test]
