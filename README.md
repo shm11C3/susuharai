@@ -80,6 +80,20 @@ that). Snapshots live in `%LOCALAPPDATA%\susuharai` on Windows,
 `~/.local/share/susuharai` elsewhere; set `SUSUHARAI_DATA_DIR` to move them.
 The newest 400 per path are kept.
 
+## Watch and alerts
+
+`susuharai watch <path>` takes a snapshot and raises an alert, as a desktop
+notification and in its output, when the drive has less than 10% free
+(`--min-free-percent`, or `--min-free-gib`) or the path grew by 10 GiB or more
+within a day (`--growth-gib`, `--growth-days`). Add `--install` to run it on
+a schedule (`--every daily` or `hourly`) with the same thresholds: it
+registers a Task Scheduler task on Windows, a launchd agent on macOS or a
+systemd user timer on Linux. `--uninstall` removes it.
+
+```sh
+susuharai watch ~ --install --every daily
+```
+
 ## Rules
 
 Knowledge about what is safe to delete lives in TOML rules, not in code, so
@@ -146,8 +160,8 @@ layers over the same data.
 
 - [x] GPUI desktop app: treemap and explained suggestion list (prototype)
 - [x] Clean from the desktop app (preview, then delete)
-- [ ] `watch`: scheduled scans (Task Scheduler / launchd / systemd timer)
-- [ ] Alerts: low free space and sudden growth, as OS notifications
+- [x] `watch`: scheduled scans (Task Scheduler / launchd / systemd timer)
+- [x] Alerts: low free space and sudden growth, as OS notifications
 - [x] Scan history and diffs ("what grew this week")
 - [ ] `susuharai mcp`: MCP server for AI agents; `agent-context`
 - [ ] Faster scanning on NTFS (MFT), hard-link aware sizes

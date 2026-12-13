@@ -6,6 +6,7 @@ use std::path::Path;
 
 use anyhow::Result;
 use serde::Serialize;
+use susuharai_core::alerts::{Alert, DiskSpace};
 use susuharai_core::clean::{Method, Outcome};
 use susuharai_core::format::{human_size, ratio, signed_size, utc_datetime};
 use susuharai_core::history::{Change, Snapshot};
@@ -20,6 +21,7 @@ const RULES_SCHEMA: &str = "susuharai/rules/v1";
 const SNAPSHOT_SAVED_SCHEMA: &str = "susuharai/snapshot-saved/v1";
 const HISTORY_SCHEMA: &str = "susuharai/history/v1";
 const DIFF_SCHEMA: &str = "susuharai/diff/v1";
+const WATCH_SCHEMA: &str = "susuharai/watch/v1";
 
 /// How a command prints its result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -508,6 +510,65 @@ pub(crate) fn print_diff(
     }
     for c in shown {
         writeln!(out, "{:>12}  {}", signed_size(c.delta()), c.path.display())?;
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct WatchAlert<'a> {
+    #[serde(flatten)]
+    alert: &'a Alert,
+    message: String,
+}
+
+#[derive(Serialize)]
+struct WatchReport<'a> {
+    schema: &'static str,
+    root: &'a Path,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    space: Option<DiskSpace>,
+    alerts: Vec<WatchAlert<'a>>,
+}
+
+pub(crate) fn print_watch(
+    out: &mut impl Write,
+    root: &Path,
+    space: Option<DiskSpace>,
+    alerts: &[Alert],
+    format: Format,
+) -> Result<()> {
+    if format == Format::Json {
+        let alerts = alerts
+            .iter()
+            .map(|alert| WatchAlert {
+                alert,
+                message: alert.message(),
+            })
+            .collect();
+        return write_json(
+            out,
+            &WatchReport {
+                schema: WATCH_SCHEMA,
+                root,
+                space,
+                alerts,
+            },
+        );
+    }
+    if let Some(s) = space {
+        writeln!(
+            out,
+            "{}: {} free of {}.",
+            root.display(),
+            human_size(s.available),
+            human_size(s.total)
+        )?;
+    }
+    if alerts.is_empty() {
+        writeln!(out, "No alerts.")?;
+    }
+    for alert in alerts {
+        writeln!(out, "ALERT  {}", alert.message())?;
     }
     Ok(())
 }
