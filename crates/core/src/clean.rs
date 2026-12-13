@@ -1,4 +1,4 @@
-//! Deleting suggested items, to the trash by default.
+//! Deleting suggested items, permanently or to the trash.
 
 use std::path::{Path, PathBuf};
 
@@ -11,7 +11,8 @@ use crate::suggest::Suggestion;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Method {
-    /// Move to the OS trash / Recycle Bin, so the user can restore it.
+    /// Move to the OS trash / Recycle Bin, so the user can restore it. The
+    /// space is freed only once the trash is emptied.
     Trash,
     /// Delete immediately. Cannot be undone.
     Permanent,
