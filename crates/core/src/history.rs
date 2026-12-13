@@ -4,13 +4,13 @@
 //! A snapshot keeps the sizes of the folders near the top of the tree, not
 //! the whole tree, so it stays small enough to keep hundreds of them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::rules::{Env, path_key};
-use crate::scan::Node;
+use crate::scan::{Node, ScanResult};
 
 /// `schema` of a saved snapshot.
 pub const SNAPSHOT_SCHEMA: &str = "susuharai/snapshot/v1";
@@ -37,6 +37,11 @@ pub struct Snapshot {
     pub total: u64,
     /// Folders and files up to the recorded depth, largest first.
     pub entries: Vec<Entry>,
+    /// Entries the scan could not read. Their sizes are missing, so a
+    /// change against another snapshot may only mean they became readable
+    /// or unreadable. Absent (0) in files written before it was recorded.
+    #[serde(default)]
+    pub unreadable: usize,
 }
 
 /// One recorded path and its size.
@@ -61,6 +66,16 @@ impl Snapshot {
             taken_at,
             total: root.size,
             entries,
+            unreadable: 0,
+        }
+    }
+
+    /// Records a scan like [`Snapshot::from_tree`], keeping how many entries
+    /// could not be read.
+    pub fn from_scan(result: &ScanResult, taken_at: u64, depth: usize) -> Self {
+        Self {
+            unreadable: result.errors.len(),
+            ..Self::from_tree(&result.root, taken_at, depth)
         }
     }
 }
@@ -98,26 +113,29 @@ impl Change {
 }
 
 /// Paths whose size changed from `old` to `new`, biggest change first.
+///
+/// Paths are compared the way the file system does: `C:\Data` and
+/// `C:\data` are the same folder on Windows.
 pub fn diff(old: &Snapshot, new: &Snapshot) -> Vec<Change> {
-    let before: HashMap<&Path, u64> = old
+    let before: HashMap<String, u64> = old
         .entries
         .iter()
-        .map(|e| (e.path.as_path(), e.size))
+        .map(|e| (path_key(&e.path), e.size))
         .collect();
     let mut changes: Vec<Change> = new
         .entries
         .iter()
         .map(|e| Change {
             path: e.path.clone(),
-            before: before.get(e.path.as_path()).copied().unwrap_or(0),
+            before: before.get(&path_key(&e.path)).copied().unwrap_or(0),
             after: e.size,
         })
         .collect();
-    let in_new: Vec<&Path> = new.entries.iter().map(|e| e.path.as_path()).collect();
+    let in_new: HashSet<String> = new.entries.iter().map(|e| path_key(&e.path)).collect();
     changes.extend(
         old.entries
             .iter()
-            .filter(|e| !in_new.contains(&e.path.as_path()))
+            .filter(|e| !in_new.contains(&path_key(&e.path)))
             .map(|e| Change {
                 path: e.path.clone(),
                 before: e.size,
@@ -328,6 +346,7 @@ mod tests {
                     size: *s,
                 })
                 .collect(),
+            unreadable: 0,
         }
     }
 
@@ -436,6 +455,34 @@ mod tests {
         let listed = store.list(Path::new("/r")).unwrap();
         assert_eq!(listed.len(), MAX_SNAPSHOTS);
         assert_eq!(listed[0].taken_at, 101, "the oldest are pruned");
+    }
+
+    #[test]
+    fn diff_matches_paths_like_the_file_system_does() {
+        let old = snapshot(1, &[("/r/Data", 5)]);
+        let new = snapshot(2, &[("/r/data", 5)]);
+
+        let changes = diff(&old, &new);
+
+        if cfg!(any(windows, target_os = "macos")) {
+            assert!(changes.is_empty(), "same folder: {changes:?}");
+        } else {
+            assert_eq!(changes.len(), 2, "different folders: {changes:?}");
+        }
+    }
+
+    #[test]
+    fn snapshots_record_unreadable_entries_and_read_older_files() {
+        let result = ScanResult {
+            root: node("/r", 0, vec![]),
+            errors: vec![PathBuf::from("/r/locked")],
+        };
+        assert_eq!(Snapshot::from_scan(&result, 1, 1).unreadable, 1);
+
+        let old_format =
+            r#"{"schema":"susuharai/snapshot/v1","root":"/r","taken_at":1,"total":0,"entries":[]}"#;
+        let parsed: Snapshot = serde_json::from_str(old_format).unwrap();
+        assert_eq!(parsed.unreadable, 0);
     }
 
     #[test]
