@@ -1,6 +1,8 @@
 //! `susuharai` command-line interface.
 
+mod notify;
 mod output;
+mod schedule;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -8,6 +10,7 @@ use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use susuharai_core::alerts::{Thresholds, check, disk_space};
 use susuharai_core::clean::{self, Method};
 use susuharai_core::history::{
     DATA_DIR_ENV, DEFAULT_DEPTH, Snapshot, Store, baseline, data_dir, diff,
@@ -17,10 +20,12 @@ use susuharai_core::scan::{ScanResult, scan};
 use susuharai_core::suggest::{Suggestion, suggest};
 
 use crate::output::Format;
+use crate::schedule::Every;
 
 /// 1 MiB: smaller matches are not worth a line in the report.
 const DEFAULT_MIN_SIZE: u64 = 1024 * 1024;
 const SECS_PER_DAY: u64 = 86_400;
+const GIB: u64 = 1024 * 1024 * 1024;
 
 /// Find what is filling your disk and what is safe to delete.
 ///
@@ -104,6 +109,12 @@ enum Command {
         #[command(flatten)]
         output: OutputArgs,
     },
+    /// Take a snapshot and raise alerts: low free space, or sudden growth.
+    ///
+    /// Meant to run on a schedule: --install registers it with the OS
+    /// scheduler (Task Scheduler, launchd or a systemd user timer) with the
+    /// same thresholds, and --uninstall removes it.
+    Watch(WatchArgs),
     /// List the cleanup rules in use.
     Rules {
         #[command(flatten)]
@@ -123,6 +134,70 @@ struct RuleArgs {
 impl RuleArgs {
     fn load(&self) -> Result<Vec<Rule>> {
         Ok(load_rules(&self.files)?)
+    }
+}
+
+#[derive(clap::Args)]
+struct WatchArgs {
+    path: PathBuf,
+    #[command(flatten)]
+    thresholds: ThresholdArgs,
+    /// Print alerts only; do not show desktop notifications.
+    #[arg(long)]
+    no_notify: bool,
+    /// Register this watch with the OS scheduler instead of running it.
+    #[arg(long, conflicts_with = "uninstall")]
+    install: bool,
+    /// How often the installed watch runs.
+    #[arg(long, value_enum, default_value_t = Every::Daily, requires = "install")]
+    every: Every,
+    /// Remove this path's watch from the OS scheduler.
+    #[arg(long)]
+    uninstall: bool,
+    #[command(flatten)]
+    output: OutputArgs,
+}
+
+#[derive(clap::Args)]
+struct ThresholdArgs {
+    /// Alert when less than this share of the drive is free, in percent.
+    #[arg(long, default_value_t = 10.0)]
+    min_free_percent: f64,
+    /// Alert when fewer than this many GiB are free.
+    #[arg(long)]
+    min_free_gib: Option<u64>,
+    /// Alert when the path grew by at least this many GiB...
+    #[arg(long, default_value_t = 10)]
+    growth_gib: u64,
+    /// ...within this many days.
+    #[arg(long, default_value_t = 1)]
+    growth_days: u64,
+}
+
+impl ThresholdArgs {
+    fn thresholds(&self) -> Thresholds {
+        Thresholds {
+            min_free_bytes: self.min_free_gib.map(|g| g.saturating_mul(GIB)),
+            min_free_ratio: Some(self.min_free_percent / 100.0),
+            growth_bytes: Some(self.growth_gib.saturating_mul(GIB)),
+            growth_window_secs: self.growth_days.saturating_mul(SECS_PER_DAY),
+        }
+    }
+
+    /// The same thresholds as command-line arguments, for a scheduled run.
+    fn to_args(&self) -> Vec<String> {
+        let mut args = vec![
+            "--min-free-percent".to_owned(),
+            self.min_free_percent.to_string(),
+            "--growth-gib".to_owned(),
+            self.growth_gib.to_string(),
+            "--growth-days".to_owned(),
+            self.growth_days.to_string(),
+        ];
+        if let Some(g) = self.min_free_gib {
+            args.extend(["--min-free-gib".to_owned(), g.to_string()]);
+        }
+        args
     }
 }
 
@@ -222,10 +297,43 @@ fn run(command: Command, out: &mut impl Write) -> Result<()> {
             let changes = diff(base, newest);
             output::print_diff(out, base, newest, &changes, top, output.format())
         }
+        Command::Watch(args) => watch(&args, out),
         Command::Rules { rules, output } => {
             output::print_rules(out, &rules.load()?, output.format())
         }
     }
+}
+
+fn watch(args: &WatchArgs, out: &mut impl Write) -> Result<()> {
+    let path = absolute(&args.path)?;
+    if args.install || args.uninstall {
+        let mut job_args = vec!["watch".to_owned(), path.display().to_string()];
+        job_args.extend(args.thresholds.to_args());
+        let program = std::env::current_exe().context("cannot find this program")?;
+        let job = schedule::Job::new(&path, program, job_args);
+        let done = if args.install {
+            schedule::install(&job, args.every)?
+        } else {
+            schedule::uninstall(&job)?
+        };
+        writeln!(out, "{done}")?;
+        return Ok(());
+    }
+    let result = scan_path(&path)?;
+    let snapshot = Snapshot::from_tree(&result.root, unix_now(), DEFAULT_DEPTH);
+    let store = store()?;
+    store.save(&snapshot)?;
+    let space = disk_space(&path).ok();
+    let alerts = check(space, &store.list(&path)?, &args.thresholds.thresholds());
+    if !args.no_notify {
+        let title = format!("susuharai: {}", path.display());
+        for alert in &alerts {
+            // A missing notifier must not hide the alert: it is still
+            // printed below.
+            let _ = notify::send(&title, &alert.message());
+        }
+    }
+    output::print_watch(out, &path, space, &alerts, args.output.format())
 }
 
 /// History is keyed by absolute path, so `.` and its full path share it.

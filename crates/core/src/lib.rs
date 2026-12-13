@@ -4,6 +4,7 @@
 //! The GUI, the CLI and AI agents all use this crate, so every result is
 //! plain, serializable data.
 
+pub mod alerts;
 pub mod clean;
 pub mod format;
 pub mod history;

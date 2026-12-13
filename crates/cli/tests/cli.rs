@@ -218,3 +218,28 @@ fn diff_needs_two_snapshots() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("susuharai snapshot"), "{err}");
 }
+
+#[test]
+fn watch_saves_a_snapshot_and_reports_low_space() {
+    let dir = fixture();
+    let data = tempfile::tempdir().expect("create data dir");
+    let root = dir.path().to_str().unwrap();
+
+    let v = run_json_with_data(
+        data.path(),
+        &[
+            "watch",
+            root,
+            "--min-free-percent",
+            "100",
+            "--no-notify",
+            "--json",
+        ],
+    );
+
+    assert_eq!(v["schema"], "susuharai/watch/v1");
+    assert_eq!(v["alerts"][0]["kind"], "low-space", "{v}");
+    assert!(v["alerts"][0]["message"].as_str().unwrap().contains("free"));
+    let history = run_json_with_data(data.path(), &["history", root, "--json"]);
+    assert_eq!(history["snapshots"].as_array().unwrap().len(), 1);
+}

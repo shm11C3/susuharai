@@ -144,6 +144,12 @@ pub fn baseline(snapshots: &[Snapshot], since_secs: u64) -> Option<&Snapshot> {
         .or_else(|| older.first())
 }
 
+/// A short, stable identifier of a scanned root, used to name its history
+/// folder and its scheduled watch.
+pub fn root_id(root: &Path) -> String {
+    format!("{:016x}", fnv1a(path_key(root).as_bytes()))
+}
+
 /// Where susuharai keeps its data: `$SUSUHARAI_DATA_DIR`, or the platform's
 /// per-user data folder.
 pub fn data_dir(env: &Env) -> Option<PathBuf> {
@@ -205,8 +211,7 @@ impl Store {
 
     /// The folder holding `root`'s snapshots.
     pub fn root_dir(&self, root: &Path) -> PathBuf {
-        self.dir
-            .join(format!("{:016x}", fnv1a(path_key(root).as_bytes())))
+        self.dir.join(root_id(root))
     }
 
     /// Saves `snapshot` and deletes the oldest ones beyond [`MAX_SNAPSHOTS`].
