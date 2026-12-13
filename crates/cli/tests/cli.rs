@@ -1,3 +1,5 @@
+//! End-to-end tests of the `susuharai` binary and its JSON output.
+
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -5,12 +7,13 @@ use std::process::Command;
 use serde_json::Value;
 
 fn write(path: &Path, bytes: usize) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, vec![0u8; bytes]).unwrap();
+    let parent = path.parent().expect("fixture paths have a parent");
+    fs::create_dir_all(parent).expect("create fixture directory");
+    fs::write(path, vec![0u8; bytes]).expect("write fixture file");
 }
 
 fn fixture() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().expect("create temp dir");
     write(&dir.path().join("rs/Cargo.toml"), 1);
     write(&dir.path().join("rs/src/main.rs"), 1);
     write(&dir.path().join("rs/target/debug/app.exe"), 500);
@@ -21,7 +24,7 @@ fn run_json(args: &[&str]) -> Value {
     let out = Command::new(env!("CARGO_BIN_EXE_susuharai"))
         .args(args)
         .output()
-        .unwrap();
+        .expect("run susuharai");
     assert!(
         out.status.success(),
         "stderr: {}",
@@ -68,7 +71,7 @@ fn clean_is_a_dry_run_unless_apply_is_given() {
 
     let v = run_json(&["clean", root, "--min-size", "0", "--json"]);
     assert_eq!(v["dry_run"], true);
-    assert!(target.exists());
+    assert!(target.exists(), "a dry run must not delete anything");
 
     let v = run_json(&[
         "clean",
@@ -81,18 +84,16 @@ fn clean_is_a_dry_run_unless_apply_is_given() {
     ]);
     assert_eq!(v["dry_run"], false);
     assert_eq!(v["freed"], 500);
-    assert!(!target.exists());
-    assert!(dir.path().join("rs/src/main.rs").exists());
+    assert!(!target.exists(), "--apply should delete the build output");
+    assert!(
+        dir.path().join("rs/src/main.rs").exists(),
+        "source files must survive"
+    );
 }
 
 #[test]
 fn rules_json_lists_builtin_rules() {
     let v = run_json(&["rules", "--json"]);
-    let ids: Vec<_> = v["rules"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r["id"].clone())
-        .collect();
-    assert!(ids.contains(&Value::from("node-modules")));
+    let rules = v["rules"].as_array().unwrap();
+    assert!(rules.iter().any(|r| r["id"] == "node-modules"), "{rules:?}");
 }

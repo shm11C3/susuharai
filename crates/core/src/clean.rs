@@ -1,10 +1,13 @@
-use std::path::PathBuf;
+//! Deleting suggested items, to the trash by default.
+
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
 use crate::rules::Safety;
 use crate::suggest::Suggestion;
 
+/// How to delete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Method {
@@ -14,11 +17,16 @@ pub enum Method {
     Permanent,
 }
 
+/// What happened to one item.
 #[derive(Debug, Clone, Serialize)]
 pub struct Outcome {
+    /// The item that was deleted, or that failed to delete.
     pub path: PathBuf,
+    /// Its size in bytes, as scanned.
     pub size: u64,
+    /// Whether it was deleted.
     pub ok: bool,
+    /// Why it was not deleted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -30,6 +38,8 @@ pub fn select(suggestions: &[Suggestion], max_safety: Safety) -> Vec<&Suggestion
     suggestions.iter().filter(|s| s.safety <= limit).collect()
 }
 
+/// Deletes every item with `method` and reports each result. A failure
+/// does not stop the remaining items.
 pub fn apply(items: &[&Suggestion], method: Method) -> Vec<Outcome> {
     items
         .iter()
@@ -48,7 +58,7 @@ pub fn apply(items: &[&Suggestion], method: Method) -> Vec<Outcome> {
         .collect()
 }
 
-fn remove(path: &std::path::Path) -> std::io::Result<()> {
+fn remove(path: &Path) -> std::io::Result<()> {
     if std::fs::symlink_metadata(path)?.is_dir() {
         std::fs::remove_dir_all(path)
     } else {
@@ -107,8 +117,12 @@ mod tests {
 
         let outcomes = apply(&refs, Method::Permanent);
 
-        assert!(!target.exists());
-        assert!(outcomes[0].ok);
-        assert!(!outcomes[1].ok && outcomes[1].error.is_some());
+        assert!(!target.exists(), "the directory should be gone");
+        assert!(outcomes[0].ok, "{:?}", outcomes[0]);
+        assert!(
+            !outcomes[1].ok && outcomes[1].error.is_some(),
+            "{:?}",
+            outcomes[1]
+        );
     }
 }

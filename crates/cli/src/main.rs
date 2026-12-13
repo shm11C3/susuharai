@@ -1,5 +1,8 @@
+//! `susuharai` command-line interface.
+
 mod output;
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -9,6 +12,8 @@ use susuharai_core::clean::{self, Method};
 use susuharai_core::rules::{Env, Rule, RuleSet, Safety, builtin_rules, parse_rules};
 use susuharai_core::scan::{ScanResult, scan};
 use susuharai_core::suggest::{Suggestion, suggest};
+
+use crate::output::Format;
 
 /// Find what is filling your disk and what is safe to delete.
 ///
@@ -32,8 +37,8 @@ enum Command {
         /// Number of entries to show.
         #[arg(long, default_value_t = 20)]
         top: usize,
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        output: OutputArgs,
     },
     /// Suggest what can be deleted, with reasons and safety levels.
     Suggest {
@@ -43,8 +48,8 @@ enum Command {
         /// Hide matches smaller than this many bytes.
         #[arg(long, default_value_t = DEFAULT_MIN_SIZE)]
         min_size: u64,
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        output: OutputArgs,
     },
     /// Delete suggested items. Without --apply, only shows what would happen.
     Clean {
@@ -63,15 +68,15 @@ enum Command {
         /// Delete permanently instead of moving to the trash.
         #[arg(long)]
         permanent: bool,
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        output: OutputArgs,
     },
     /// List the cleanup rules in use.
     Rules {
         #[command(flatten)]
         rules: RuleArgs,
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        output: OutputArgs,
     },
 }
 
@@ -95,20 +100,44 @@ impl RuleArgs {
     }
 }
 
+#[derive(clap::Args)]
+struct OutputArgs {
+    /// Print JSON for scripts and AI agents.
+    #[arg(long)]
+    json: bool,
+}
+
+impl OutputArgs {
+    const fn format(&self) -> Format {
+        if self.json {
+            Format::Json
+        } else {
+            Format::Human
+        }
+    }
+}
+
 fn main() -> Result<()> {
-    match Cli::parse().command {
-        Command::Scan { path, top, json } => {
+    let mut out = std::io::stdout().lock();
+    run(Cli::parse().command, &mut out)?;
+    out.flush()?;
+    Ok(())
+}
+
+fn run(command: Command, out: &mut impl Write) -> Result<()> {
+    match command {
+        Command::Scan { path, top, output } => {
             let result = scan_path(&path)?;
-            output::print_scan(&result, top, json)
+            output::print_scan(out, &result, top, output.format())
         }
         Command::Suggest {
             path,
             rules,
             min_size,
-            json,
+            output,
         } => {
             let (result, suggestions) = analyze(&path, &rules, min_size)?;
-            output::print_suggest(&result, &suggestions, json)
+            output::print_suggest(out, &result, &suggestions, output.format())
         }
         Command::Clean {
             path,
@@ -117,7 +146,7 @@ fn main() -> Result<()> {
             apply,
             include_review,
             permanent,
-            json,
+            output,
         } => {
             let (_, suggestions) = analyze(&path, &rules, min_size)?;
             let max = if include_review {
@@ -132,9 +161,11 @@ fn main() -> Result<()> {
                 Method::Trash
             };
             let outcomes = apply.then(|| clean::apply(&selected, method));
-            output::print_clean(&selected, outcomes.as_deref(), method, json)
+            output::print_clean(out, &selected, outcomes.as_deref(), method, output.format())
         }
-        Command::Rules { rules, json } => output::print_rules(&rules.load()?, json),
+        Command::Rules { rules, output } => {
+            output::print_rules(out, &rules.load()?, output.format())
+        }
     }
 }
 

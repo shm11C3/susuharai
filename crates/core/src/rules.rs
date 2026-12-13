@@ -1,3 +1,8 @@
+//! Cleanup rules: what is safe to delete, and why.
+//!
+//! Rules are data, written in TOML, so anyone can add one without touching
+//! code. The built-in set lives in `rules/builtin.toml`.
+
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
@@ -7,56 +12,87 @@ use crate::scan::Node;
 
 const BUILTIN_RULES: &str = include_str!("../rules/builtin.toml");
 
+/// How safe it is to delete what a rule matches. Ordered from safest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Safety {
+    /// Recreated automatically by a tool; deleting it costs only time.
     Safe,
+    /// Probably unneeded, but the user should decide.
     Review,
+    /// Shown for information and never cleaned.
     Danger,
 }
 
+/// What kind of data a rule matches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Category {
+    /// Compiler or bundler output, such as `target/` or `node_modules/`.
     BuildArtifact,
+    /// Downloaded packages kept by a package manager.
     PackageCache,
+    /// Temporary files.
     Temp,
+    /// Virtual machine or container disk images.
     VirtualDisk,
+    /// Anything else.
     Other,
 }
 
+/// Which entries a rule applies to. Exactly one of `paths`, `suffix` or
+/// `extension` is set; `markers` and `min_size` narrow the match further.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Matcher {
+    /// Exact locations, with `~` and `${VAR}` expanded.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
+    /// Directories whose path ends with one of these, such as `target/debug`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub suffix: Vec<String>,
+    /// Paths relative to the matched directory, one of which must exist,
+    /// such as `../package.json`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub markers: Vec<String>,
+    /// File extensions without the dot, such as `vhdx`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extension: Vec<String>,
+    /// Smallest size in bytes that the rule reports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_size: Option<u64>,
 }
 
+/// One cleanup rule, as written in a rule file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Rule {
+    /// Stable identifier, such as `node-modules`.
     pub id: String,
+    /// Short human-readable name.
     pub name: String,
+    /// What kind of data the rule matches.
     pub category: Category,
+    /// How safe deleting a match is.
     pub safety: Safety,
+    /// Whether a tool recreates the data on demand.
     pub regenerable: bool,
+    /// Plain-language explanation of why the data can go.
     pub reason: String,
+    /// The recommended way to clean, if better than deleting the files.
     #[serde(default)]
     pub how_to_clean: Option<String>,
+    /// Which entries the rule applies to.
     #[serde(rename = "match")]
     pub matcher: Matcher,
 }
 
+/// A rule file that cannot be used.
 #[derive(Debug, thiserror::Error)]
 pub enum RuleError {
+    /// The file is not valid TOML or does not have the rule shape.
     #[error("invalid rule file: {0}")]
     Parse(#[from] toml::de::Error),
+    /// A rule sets none, or more than one, of `paths`, `suffix` and
+    /// `extension`. Carries the rule's id.
     #[error("rule `{0}` must set exactly one of paths, suffix or extension")]
     NoMatcher(String),
 }
@@ -68,6 +104,11 @@ struct RuleFile {
 }
 
 /// Parses a TOML rule file (see `rules/builtin.toml` for the format).
+///
+/// # Errors
+///
+/// Returns [`RuleError::Parse`] for malformed TOML and
+/// [`RuleError::NoMatcher`] for a rule without exactly one match kind.
 pub fn parse_rules(text: &str) -> Result<Vec<Rule>, RuleError> {
     let file: RuleFile = toml::from_str(text)?;
     for rule in &file.rule {
@@ -84,6 +125,11 @@ pub fn parse_rules(text: &str) -> Result<Vec<Rule>, RuleError> {
     Ok(file.rule)
 }
 
+/// The rules shipped with susuharai.
+///
+/// # Panics
+///
+/// Never in a released build: the built-in file is checked by a unit test.
 pub fn builtin_rules() -> Vec<Rule> {
     parse_rules(BUILTIN_RULES).expect("built-in rules are valid")
 }
@@ -91,11 +137,14 @@ pub fn builtin_rules() -> Vec<Rule> {
 /// Values used to expand `~` and `${VAR}` in rule paths.
 #[derive(Debug, Clone, Default)]
 pub struct Env {
+    /// The user's home directory, for `~`.
     pub home: Option<PathBuf>,
+    /// Environment variables, for `${VAR}`.
     pub vars: HashMap<String, String>,
 }
 
 impl Env {
+    /// Reads the home directory and environment of the current process.
     pub fn from_system() -> Self {
         Self {
             home: std::env::home_dir(),
@@ -123,11 +172,14 @@ impl Env {
 }
 
 /// Rules with their paths resolved for one machine.
+#[derive(Debug)]
 pub struct RuleSet {
     rules: Vec<(Rule, Vec<PathBuf>)>,
 }
 
 impl RuleSet {
+    /// Resolves the paths of `rules` with `env`. Rules are tried in order,
+    /// so earlier rules take precedence.
     pub fn new(rules: Vec<Rule>, env: &Env) -> Self {
         let rules = rules
             .into_iter()
@@ -144,6 +196,7 @@ impl RuleSet {
         Self { rules }
     }
 
+    /// The rules, in the order they are tried.
     pub fn rules(&self) -> impl Iterator<Item = &Rule> {
         self.rules.iter().map(|(r, _)| r)
     }
@@ -235,10 +288,10 @@ mod tests {
     fn builtin_rules_parse_and_have_unique_ids() {
         let rules = builtin_rules();
         let mut ids: Vec<_> = rules.iter().map(|r| r.id.as_str()).collect();
-        ids.sort();
+        ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), rules.len());
-        assert!(rules.len() >= 5);
+        assert!(rules.len() >= 5, "only {} built-in rules", rules.len());
     }
 
     #[test]
@@ -253,7 +306,10 @@ mod tests {
             reason = "x"
             [rule.match]
         "#;
-        assert!(matches!(parse_rules(text), Err(RuleError::NoMatcher(id)) if id == "x"));
+        assert!(
+            matches!(parse_rules(text), Err(RuleError::NoMatcher(id)) if id == "x"),
+            "a rule without a matcher must be rejected"
+        );
     }
 
     #[test]
@@ -283,10 +339,11 @@ mod tests {
 
         let hit = set.match_node(&dir_node(project.join("target/debug"), 1));
         assert_eq!(hit.map(|r| r.id.as_str()), Some("rust-target-profile"));
-        assert!(set.match_node(&dir_node(stray, 1)).is_none());
-        assert!(
+        assert_eq!(set.match_node(&dir_node(stray, 1)).map(|r| &r.id), None);
+        assert_eq!(
             set.match_node(&dir_node(project.join("target"), 1))
-                .is_none()
+                .map(|r| &r.id),
+            None
         );
     }
 
@@ -308,7 +365,7 @@ mod tests {
         let set = RuleSet::new(builtin_rules(), &Env::default());
         let mut disk = dir_node(PathBuf::from("/vm/disk.vhdx"), 1024);
         disk.is_dir = false;
-        assert!(set.match_node(&disk).is_none());
+        assert_eq!(set.match_node(&disk).map(|r| &r.id), None);
 
         disk.size = 20 * 1024 * 1024 * 1024;
         assert_eq!(

@@ -1,6 +1,8 @@
 //! susuharai-core: scan a directory tree, match it against cleanup rules and
-//! produce explained suggestions. The GUI, the CLI and AI agents all use this
-//! crate, so every result is plain, serializable data.
+//! produce explained suggestions.
+//!
+//! The GUI, the CLI and AI agents all use this crate, so every result is
+//! plain, serializable data.
 
 pub mod clean;
 pub mod format;

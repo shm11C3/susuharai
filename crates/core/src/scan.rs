@@ -1,3 +1,5 @@
+//! Parallel directory scanner that builds a size tree.
+
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -5,26 +7,38 @@ use std::time::SystemTime;
 /// everything below them.
 #[derive(Debug, Clone)]
 pub struct Node {
+    /// Full path of the entry.
     pub path: PathBuf,
+    /// Whether the entry is a directory.
     pub is_dir: bool,
+    /// Size in bytes; for a directory, the total of everything below it.
     pub size: u64,
+    /// Number of files at or below this entry.
     pub file_count: u64,
     /// Most recent modification time of this entry or anything below it.
     pub latest_modified: Option<SystemTime>,
-    pub children: Vec<Node>,
+    /// Entries directly inside a directory, largest first. Empty for files.
+    pub children: Vec<Self>,
 }
 
 /// Result of a scan: the tree plus the paths that could not be read.
 #[derive(Debug, Clone)]
 pub struct ScanResult {
+    /// The scanned tree.
     pub root: Node,
+    /// Entries that could not be read and are missing from the tree.
     pub errors: Vec<PathBuf>,
 }
 
-/// Scans `root` recursively. Subdirectories are walked in parallel.
+/// Scans `root` recursively, walking subdirectories in parallel.
+///
 /// Symbolic links and Windows junctions are not followed, so a link cannot
 /// make the scan loop or count the same data twice. Entries that cannot be
 /// read are skipped and listed in [`ScanResult::errors`].
+///
+/// # Errors
+///
+/// Returns the I/O error when `root` itself cannot be read.
 pub fn scan(root: &Path) -> std::io::Result<ScanResult> {
     let meta = std::fs::symlink_metadata(root)?;
     let mut errors = Vec::new();
@@ -48,7 +62,7 @@ fn leaf(path: PathBuf, meta: &std::fs::Metadata) -> Node {
 }
 
 fn scan_dir(path: PathBuf, modified: Option<SystemTime>, errors: &mut Vec<PathBuf>) -> Node {
-    use rayon::prelude::*;
+    use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
     let mut files = Vec::new();
     let mut dirs = Vec::new();
@@ -121,7 +135,7 @@ mod tests {
 
         assert_eq!(result.root.size, 175);
         assert_eq!(result.root.file_count, 3);
-        assert!(result.errors.is_empty());
+        assert_eq!(result.errors, Vec::<PathBuf>::new());
     }
 
     #[test]
@@ -139,7 +153,7 @@ mod tests {
             .collect();
 
         assert_eq!(names, ["big", "small.bin"]);
-        assert!(result.root.children[0].is_dir);
+        assert!(result.root.children[0].is_dir, "big should be a directory");
     }
 
     #[test]
@@ -150,15 +164,18 @@ mod tests {
 
         let result = scan(&file).unwrap();
 
-        assert!(!result.root.is_dir);
+        assert!(!result.root.is_dir, "a file is not a directory");
         assert_eq!(result.root.size, 42);
-        assert!(result.root.children.is_empty());
+        assert_eq!(result.root.children.len(), 0);
     }
 
     #[test]
     fn missing_root_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(scan(&dir.path().join("nope")).is_err());
+        assert!(
+            scan(&dir.path().join("nope")).is_err(),
+            "scanning a missing path must fail"
+        );
     }
 
     #[test]
@@ -169,7 +186,11 @@ mod tests {
         let result = scan(dir.path()).unwrap();
         let file_time = result.root.children[0].children[0].latest_modified;
 
-        assert!(file_time.is_some());
-        assert!(result.root.latest_modified >= file_time);
+        assert!(file_time.is_some(), "the file has a modification time");
+        assert!(
+            result.root.latest_modified >= file_time,
+            "root {:?} < file {file_time:?}",
+            result.root.latest_modified
+        );
     }
 }

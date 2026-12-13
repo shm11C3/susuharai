@@ -10,9 +10,9 @@ use susuharai_core::suggest::Suggestion;
 use susuharai_core::treemap::{Rect, squarify};
 
 /// Height of the label strip at the top of a directory cell.
-pub const HEADER: f64 = 16.0;
+pub(crate) const HEADER: f64 = 16.0;
 /// Gap between a directory cell and its children.
-pub const PADDING: f64 = 2.0;
+pub(crate) const PADDING: f64 = 2.0;
 /// Directory cells smaller than this are not subdivided.
 const MIN_NESTED: f64 = 40.0;
 /// Cells smaller than this in either direction are not drawn.
@@ -21,15 +21,15 @@ const MIN_CELL: f64 = 2.0;
 /// What the treemap needs to know about suggestions: which paths are
 /// suggested, and how much can be reclaimed below every directory.
 #[derive(Debug, Default)]
-pub struct Marks {
-    pub safety: HashMap<PathBuf, Safety>,
-    pub reclaimable: HashMap<PathBuf, u64>,
+pub(crate) struct Marks {
+    pub(crate) safety: HashMap<PathBuf, Safety>,
+    pub(crate) reclaimable: HashMap<PathBuf, u64>,
 }
 
 impl Marks {
     /// `root` bounds the walk up from each suggestion; ancestors above it are
     /// not recorded.
-    pub fn new(suggestions: &[Suggestion], root: &Path) -> Self {
+    pub(crate) fn new(suggestions: &[Suggestion], root: &Path) -> Self {
         let mut marks = Self::default();
         for s in suggestions {
             marks.safety.insert(s.path.clone(), s.safety);
@@ -49,23 +49,23 @@ impl Marks {
 }
 
 #[derive(Debug, Clone)]
-pub struct Cell {
+pub(crate) struct Cell {
     /// Child indices from the focused node down to this cell.
-    pub chain: Vec<usize>,
-    pub rect: Rect,
-    pub depth: u8,
-    pub name: String,
-    pub size: u64,
-    pub is_dir: bool,
+    pub(crate) chain: Vec<usize>,
+    pub(crate) rect: Rect,
+    pub(crate) depth: u8,
+    pub(crate) name: String,
+    pub(crate) size: u64,
+    pub(crate) is_dir: bool,
     /// Safety of the suggestion this cell is (or lies inside), if any.
-    pub safety: Option<Safety>,
+    pub(crate) safety: Option<Safety>,
     /// Bytes below this cell that suggestions say can be deleted.
-    pub reclaimable: u64,
+    pub(crate) reclaimable: u64,
 }
 
 /// Lays out two levels of `focus` inside `area`, largest first.
 /// A cell inside a suggested directory inherits that suggestion's safety.
-pub fn build_cells(
+pub(crate) fn build_cells(
     focus: &Node,
     area: Rect,
     marks: &Marks,
@@ -91,7 +91,7 @@ pub fn build_cells(
         let inner = Rect::new(
             rect.x + PADDING,
             rect.y + HEADER,
-            rect.w - 2.0 * PADDING,
+            rect.w - PADDING - PADDING,
             rect.h - HEADER - PADDING,
         );
         let sizes: Vec<u64> = child.children.iter().map(|c| c.size).collect();
@@ -123,11 +123,10 @@ fn cell(
         chain,
         rect,
         depth,
-        name: node
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| node.path.display().to_string()),
+        name: node.path.file_name().map_or_else(
+            || node.path.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        ),
         size: node.size,
         is_dir: node.is_dir,
         safety,
@@ -140,12 +139,12 @@ fn cell(
 }
 
 /// Follows child indices from `root`.
-pub fn node_at<'a>(root: &'a Node, chain: &[usize]) -> Option<&'a Node> {
+pub(crate) fn node_at<'a>(root: &'a Node, chain: &[usize]) -> Option<&'a Node> {
     chain.iter().try_fold(root, |n, &i| n.children.get(i))
 }
 
 /// Child indices from `root` to the node at `path`, if it is in the tree.
-pub fn chain_to(root: &Node, path: &Path) -> Option<Vec<usize>> {
+pub(crate) fn chain_to(root: &Node, path: &Path) -> Option<Vec<usize>> {
     let mut chain = Vec::new();
     let mut node = root;
     while node.path != path {

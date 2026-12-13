@@ -1,39 +1,58 @@
-//! Squarified treemap layout (Bruls, Huizing, van Wijk 2000). UI-independent:
-//! the GUI only draws the rectangles computed here.
+//! Squarified treemap layout (Bruls, Huizing, van Wijk 2000).
+//!
+//! UI-independent: the GUI only draws the rectangles computed here.
 
+use crate::format::approx_f64;
+
+/// An axis-aligned rectangle; `x` and `y` are the top-left corner.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rect {
+    /// Left edge.
     pub x: f64,
+    /// Top edge.
     pub y: f64,
+    /// Width.
     pub w: f64,
+    /// Height.
     pub h: f64,
 }
 
 impl Rect {
-    pub fn new(x: f64, y: f64, w: f64, h: f64) -> Self {
+    /// A rectangle with its top-left corner at (`x`, `y`).
+    pub const fn new(x: f64, y: f64, w: f64, h: f64) -> Self {
         Self { x, y, w, h }
     }
 
+    /// Width times height.
     pub fn area(&self) -> f64 {
         self.w * self.h
     }
 }
 
-/// Lays out `weights` inside `area`. `weights` must be sorted largest first
-/// (scan results already are). Returns one rectangle per weight, in the same
-/// order; a zero weight gets a zero-sized rectangle.
+/// Whether a row is the last one, which takes all remaining space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Row {
+    Inner,
+    Last,
+}
+
+/// Lays out `weights` inside `area`.
+///
+/// `weights` must be sorted largest first (scan results already are).
+/// Returns one rectangle per weight, in the same order; a zero weight gets a
+/// zero-sized rectangle.
 pub fn squarify(weights: &[u64], area: Rect) -> Vec<Rect> {
     let mut out = vec![Rect::new(area.x, area.y, 0.0, 0.0); weights.len()];
     let total: u64 = weights.iter().sum();
     if total == 0 || area.area() <= 0.0 {
         return out;
     }
-    let scale = area.area() / total as f64;
+    let scale = area.area() / approx_f64(total);
     let items: Vec<(usize, f64)> = weights
         .iter()
         .enumerate()
         .filter(|(_, w)| **w > 0)
-        .map(|(i, w)| (i, *w as f64 * scale))
+        .map(|(i, w)| (i, approx_f64(*w) * scale))
         .collect();
 
     let mut free = area;
@@ -50,7 +69,12 @@ pub fn squarify(weights: &[u64], area: Rect) -> Vec<Rect> {
             best = next;
             end += 1;
         }
-        free = lay_row(&items[start..end], free, end == items.len(), &mut out);
+        let row = if end == items.len() {
+            Row::Last
+        } else {
+            Row::Inner
+        };
+        free = lay_row(&items[start..end], free, row, &mut out);
         start = end;
     }
     out
@@ -67,13 +91,18 @@ fn worst_ratio(row: &[(usize, f64)], side: f64) -> f64 {
 }
 
 /// Places one row along the shorter side of `free` and returns what is left.
+///
 /// The last row takes all remaining space and the last item of each row ends
 /// exactly at the edge, so floating-point rounding never leaves a gap.
-fn lay_row(row: &[(usize, f64)], free: Rect, last: bool, out: &mut [Rect]) -> Rect {
+fn lay_row(row: &[(usize, f64)], free: Rect, kind: Row, out: &mut [Rect]) -> Rect {
     let sum: f64 = row.iter().map(|(_, v)| v).sum();
     let n = row.len();
     if free.w >= free.h {
-        let width = if last { free.w } else { sum / free.h };
+        let width = if kind == Row::Last {
+            free.w
+        } else {
+            sum / free.h
+        };
         let mut y = free.y;
         for (k, &(i, v)) in row.iter().enumerate() {
             let h = if k + 1 == n {
@@ -86,7 +115,11 @@ fn lay_row(row: &[(usize, f64)], free: Rect, last: bool, out: &mut [Rect]) -> Re
         }
         Rect::new(free.x + width, free.y, free.w - width, free.h)
     } else {
-        let height = if last { free.h } else { sum / free.w };
+        let height = if kind == Row::Last {
+            free.h
+        } else {
+            sum / free.w
+        };
         let mut x = free.x;
         for (k, &(i, v)) in row.iter().enumerate() {
             let w = if k + 1 == n {
@@ -104,6 +137,7 @@ fn lay_row(row: &[(usize, f64)], free: Rect, last: bool, out: &mut [Rect]) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::ratio;
 
     const EPS: f64 = 1e-6;
 
@@ -122,7 +156,7 @@ mod tests {
 
     #[test]
     fn empty_input_gives_no_rectangles() {
-        assert!(squarify(&[], Rect::new(0.0, 0.0, 100.0, 100.0)).is_empty());
+        assert_eq!(squarify(&[], Rect::new(0.0, 0.0, 100.0, 100.0)), []);
     }
 
     #[test]
@@ -134,10 +168,13 @@ mod tests {
 
         assert_eq!(rects.len(), weights.len());
         for (r, w) in rects.iter().zip(weights) {
-            let expected = area.area() * w as f64 / total as f64;
+            let expected = area.area() * ratio(w, total);
             assert!((r.area() - expected).abs() < 1e-3, "{r:?} vs {expected}");
-            assert!(r.x >= -EPS && r.y >= -EPS);
-            assert!(r.x + r.w <= area.w + EPS && r.y + r.h <= area.h + EPS);
+            assert!(r.x >= -EPS && r.y >= -EPS, "{r:?} starts outside");
+            assert!(
+                r.x + r.w <= area.w + EPS && r.y + r.h <= area.h + EPS,
+                "{r:?} ends outside"
+            );
         }
         for (i, a) in rects.iter().enumerate() {
             for b in &rects[i + 1..] {
@@ -161,8 +198,8 @@ mod tests {
     fn zero_weights_get_zero_area() {
         let rects = squarify(&[10, 0, 0], Rect::new(0.0, 0.0, 10.0, 10.0));
         assert_eq!(rects.len(), 3);
-        assert!((rects[0].area() - 100.0).abs() < EPS);
-        assert_eq!(rects[1].area(), 0.0);
-        assert_eq!(rects[2].area(), 0.0);
+        assert!((rects[0].area() - 100.0).abs() < EPS, "{:?}", rects[0]);
+        assert!(rects[1].area().abs() < EPS, "{:?}", rects[1]);
+        assert!(rects[2].area().abs() < EPS, "{:?}", rects[2]);
     }
 }

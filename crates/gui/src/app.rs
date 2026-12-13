@@ -1,9 +1,13 @@
+//! The main window: treemap, suggestion list and status bar.
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use gpui::{AnyElement, Context, Hsla, Rgba, SharedString, Window, div, prelude::*, px, rgb};
-use susuharai_core::format::human_size;
+use gpui::{
+    AnyElement, Context, Hsla, Pixels, Rgba, SharedString, Window, div, prelude::*, px, rgb,
+};
+use susuharai_core::format::{human_size, ratio};
 use susuharai_core::rules::{Env, RuleSet, Safety, builtin_rules};
 use susuharai_core::scan::{Node, scan};
 use susuharai_core::suggest::{Suggestion, suggest};
@@ -14,6 +18,10 @@ use crate::layout::{Cell, HEADER, Marks, build_cells, chain_to, node_at};
 const TOP_H: f32 = 44.0;
 const STATUS_H: f32 = 28.0;
 const SIDEBAR_W: f32 = 400.0;
+/// The treemap never shrinks below this, even in a tiny window.
+const MIN_TREEMAP: f32 = 100.0;
+/// Cells narrower than this get no label; it would be cut to a few letters.
+const MIN_LABEL_W: f64 = 56.0;
 /// Height of the green bar showing how much of a folder can be deleted.
 const STRIP_H: f32 = 3.0;
 /// Suggestions smaller than this are not listed.
@@ -21,20 +29,24 @@ const MIN_SUGGESTION: u64 = 1 << 20;
 /// How often the "Scanning…" timer refreshes.
 const TICK: Duration = Duration::from_millis(500);
 
+#[expect(
+    clippy::unreadable_literal,
+    reason = "colors read best as 0xRRGGBB, as in design tools"
+)]
 mod color {
-    pub const BG: u32 = 0x11131a;
-    pub const PANEL: u32 = 0x181b24;
-    pub const BORDER: u32 = 0x2a2f3c;
-    pub const FG: u32 = 0xe6e8ee;
-    pub const MUTED: u32 = 0x8a90a0;
-    pub const SAFE: u32 = 0x2f9e64;
-    pub const REVIEW: u32 = 0xd99a1e;
-    pub const DANGER: u32 = 0xd0453a;
-    pub const DIR: [u32; 2] = [0x34415f, 0x45577d];
-    pub const FILE: [u32; 2] = [0x262c3b, 0x2f3749];
-    pub const SAFE_CELL: [u32; 2] = [0x23704a, 0x2f8c5c];
-    pub const REVIEW_CELL: [u32; 2] = [0x8a6416, 0xa3781c];
-    pub const DANGER_CELL: [u32; 2] = [0x8a2f28, 0xa53a31];
+    pub(super) const BG: u32 = 0x11131a;
+    pub(super) const PANEL: u32 = 0x181b24;
+    pub(super) const BORDER: u32 = 0x2a2f3c;
+    pub(super) const FG: u32 = 0xe6e8ee;
+    pub(super) const MUTED: u32 = 0x8a90a0;
+    pub(super) const SAFE: u32 = 0x2f9e64;
+    pub(super) const REVIEW: u32 = 0xd99a1e;
+    pub(super) const DANGER: u32 = 0xd0453a;
+    pub(super) const DIR: [u32; 2] = [0x34415f, 0x45577d];
+    pub(super) const FILE: [u32; 2] = [0x262c3b, 0x2f3749];
+    pub(super) const SAFE_CELL: [u32; 2] = [0x23704a, 0x2f8c5c];
+    pub(super) const REVIEW_CELL: [u32; 2] = [0x8a6416, 0xa3781c];
+    pub(super) const DANGER_CELL: [u32; 2] = [0x8a2f28, 0xa53a31];
 }
 
 struct Analysis {
@@ -58,7 +70,7 @@ struct Hover {
     reclaimable: u64,
 }
 
-pub struct SusuharaiApp {
+pub(crate) struct SusuharaiApp {
     root_path: PathBuf,
     state: State,
     /// Child indices from the scan root to the node shown in the treemap.
@@ -67,7 +79,7 @@ pub struct SusuharaiApp {
 }
 
 impl SusuharaiApp {
-    pub fn new(root_path: PathBuf, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(root_path: PathBuf, cx: &Context<'_, Self>) -> Self {
         let mut app = Self {
             root_path,
             state: State::Scanning(Instant::now()),
@@ -78,7 +90,7 @@ impl SusuharaiApp {
         app
     }
 
-    fn start_scan(&mut self, cx: &mut Context<Self>) {
+    fn start_scan(&mut self, cx: &Context<'_, Self>) {
         let started = Instant::now();
         self.state = State::Scanning(started);
         self.focus.clear();
@@ -119,7 +131,7 @@ impl SusuharaiApp {
         .detach();
     }
 
-    fn zoom_to(&mut self, chain: Vec<usize>, cx: &mut Context<Self>) {
+    fn zoom_to(&mut self, chain: Vec<usize>, cx: &mut Context<'_, Self>) {
         self.focus = chain;
         self.hover = None;
         cx.notify();
@@ -141,7 +153,17 @@ fn analyze(path: &Path) -> Result<Analysis, String> {
     })
 }
 
-fn safety_color(s: Safety) -> u32 {
+/// Converts a layout coordinate to GPUI pixels.
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "layout coordinates are window-sized, far inside f32's range"
+)]
+const fn to_px(v: f64) -> Pixels {
+    px(v as f32)
+}
+
+const fn safety_color(s: Safety) -> u32 {
     match s {
         Safety::Safe => color::SAFE,
         Safety::Review => color::REVIEW,
@@ -149,7 +171,7 @@ fn safety_color(s: Safety) -> u32 {
     }
 }
 
-fn safety_label(s: Safety) -> &'static str {
+const fn safety_label(s: Safety) -> &'static str {
     match s {
         Safety::Safe => "safe",
         Safety::Review => "review",
@@ -170,7 +192,7 @@ fn cell_color(c: &Cell) -> Rgba {
 }
 
 impl Render for SusuharaiApp {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let body: AnyElement = match &self.state {
             State::Scanning(started) => centered(format!(
                 "Scanning {} … {:.0}s",
@@ -180,14 +202,14 @@ impl Render for SusuharaiApp {
             State::Failed(e) => centered(e.clone()),
             State::Ready(a) => {
                 let viewport = window.viewport_size();
-                let w = f32::from(viewport.width) - SIDEBAR_W;
-                let h = f32::from(viewport.height) - TOP_H - STATUS_H;
+                let width = f32::from(viewport.width) - SIDEBAR_W;
+                let height = f32::from(viewport.height) - TOP_H - STATUS_H;
                 div()
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .child(self.treemap(a, w.max(100.0), h.max(100.0), cx))
-                    .child(self.sidebar(a, cx))
+                    .child(self.treemap(a, width.max(MIN_TREEMAP), height.max(MIN_TREEMAP), cx))
+                    .child(Self::sidebar(a, cx))
                     .into_any_element()
             }
         };
@@ -217,7 +239,7 @@ fn centered(text: String) -> AnyElement {
 }
 
 impl SusuharaiApp {
-    fn top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn top_bar(&self, cx: &Context<'_, Self>) -> impl IntoElement {
         let mut crumbs = div().flex().items_center().gap_1().overflow_hidden();
         if let State::Ready(a) = &self.state {
             for depth in 0..=self.focus.len() {
@@ -230,8 +252,7 @@ impl SusuharaiApp {
                 } else {
                     node.path
                         .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default()
+                        .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
                 };
                 if depth > 0 {
                     crumbs = crumbs.child(div().text_color(rgb(color::MUTED)).child("›"));
@@ -276,68 +297,71 @@ impl SusuharaiApp {
             )
     }
 
-    fn treemap(&self, a: &Analysis, w: f32, h: f32, cx: &mut Context<Self>) -> impl IntoElement {
-        let focus = node_at(&a.root, &self.focus).unwrap_or(&a.root);
+    fn treemap(
+        &self,
+        analysis: &Analysis,
+        width: f32,
+        height: f32,
+        cx: &Context<'_, Self>,
+    ) -> impl IntoElement {
+        let root = &analysis.root;
+        let focus = node_at(root, &self.focus).unwrap_or(root);
         let inherited = (0..=self.focus.len())
-            .filter_map(|d| node_at(&a.root, &self.focus[..d]))
-            .find_map(|n| a.marks.safety.get(&n.path).copied());
+            .filter_map(|depth| node_at(root, &self.focus[..depth]))
+            .find_map(|node| analysis.marks.safety.get(&node.path).copied());
         let cells = build_cells(
             focus,
-            Rect::new(0.0, 0.0, w as f64, h as f64),
-            &a.marks,
+            Rect::new(0.0, 0.0, f64::from(width), f64::from(height)),
+            &analysis.marks,
             inherited,
         );
 
         let base = self.focus.clone();
-        let elements = cells.into_iter().enumerate().map(|(n, c)| {
-            let (x, y, cw, ch) = (
-                c.rect.x as f32,
-                c.rect.y as f32,
-                c.rect.w as f32,
-                c.rect.h as f32,
-            );
-            let show_label = cw > 56.0 && ch as f64 > HEADER - 2.0;
-            let reclaim = (c.safety.is_none() && c.reclaimable > 0).then_some(c.reclaimable);
+        let elements = cells.into_iter().enumerate().map(|(index, cell)| {
+            let rect = cell.rect;
+            let show_label = rect.w > MIN_LABEL_W && rect.h > HEADER - 2.0;
+            let reclaim =
+                (cell.safety.is_none() && cell.reclaimable > 0).then_some(cell.reclaimable);
             let label = match reclaim {
-                Some(r) => format!(
+                Some(bytes) => format!(
                     "{}  {}  ({} deletable)",
-                    c.name,
-                    human_size(c.size),
-                    human_size(r)
+                    cell.name,
+                    human_size(cell.size),
+                    human_size(bytes)
                 ),
-                None => format!("{}  {}", c.name, human_size(c.size)),
+                None => format!("{}  {}", cell.name, human_size(cell.size)),
             };
-            let strip_w = reclaim.map(|r| cw * (r as f64 / c.size.max(1) as f64).min(1.0) as f32);
+            let strip_w = reclaim.map(|bytes| to_px(rect.w * ratio(bytes, cell.size).min(1.0)));
             let mut chain = base.clone();
-            chain.extend(&c.chain);
-            let path = node_at(&a.root, &chain)
-                .map(|n| n.path.display().to_string())
-                .unwrap_or_default();
-            let (size, safety, is_dir, reclaimable) = (c.size, c.safety, c.is_dir, c.reclaimable);
+            chain.extend(&cell.chain);
+            let path = node_at(root, &chain)
+                .map_or_else(String::new, |node| node.path.display().to_string());
+            let (size, safety, is_dir, reclaimable) =
+                (cell.size, cell.safety, cell.is_dir, cell.reclaimable);
 
             div()
-                .id(("cell", n))
+                .id(("cell", index))
                 .absolute()
-                .left(px(x))
-                .top(px(y))
-                .w(px(cw))
-                .h(px(ch))
-                .bg(cell_color(&c))
+                .left(to_px(rect.x))
+                .top(to_px(rect.y))
+                .w(to_px(rect.w))
+                .h(to_px(rect.h))
+                .bg(cell_color(&cell))
                 .border_1()
                 .border_color(rgb(color::BG))
                 .overflow_hidden()
                 .text_xs()
                 .px_1()
-                .when(is_dir, |d| d.cursor_pointer())
-                .hover(|s| s.border_color(rgb(color::FG)))
+                .when(is_dir, Styled::cursor_pointer)
+                .hover(|style| style.border_color(rgb(color::FG)))
                 .when(show_label, |d| d.child(div().truncate().child(label)))
-                .when_some(strip_w, |d, sw| {
+                .when_some(strip_w, |d, strip| {
                     d.child(
                         div()
                             .absolute()
                             .left(px(0.))
                             .bottom(px(0.))
-                            .w(px(sw))
+                            .w(strip)
                             .h(px(STRIP_H))
                             .bg(rgb(color::SAFE)),
                     )
@@ -362,14 +386,14 @@ impl SusuharaiApp {
 
         div()
             .relative()
-            .w(px(w))
-            .h(px(h))
+            .w(px(width))
+            .h(px(height))
             .flex_none()
             .overflow_hidden()
             .children(elements)
     }
 
-    fn sidebar(&self, a: &Analysis, cx: &mut Context<Self>) -> impl IntoElement {
+    fn sidebar(a: &Analysis, cx: &Context<'_, Self>) -> impl IntoElement {
         let total = |s: Safety| -> u64 {
             a.suggestions
                 .iter()
@@ -381,8 +405,7 @@ impl SusuharaiApp {
             let target = s.path.clone();
             let idle = s
                 .idle_days
-                .map(|d| format!("idle {d}d"))
-                .unwrap_or_default();
+                .map_or_else(String::new, |d| format!("idle {d}d"));
             div()
                 .id(("suggestion", i))
                 .flex()

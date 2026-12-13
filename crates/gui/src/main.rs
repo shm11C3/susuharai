@@ -8,6 +8,10 @@ use std::path::PathBuf;
 use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
 use gpui_platform::application;
 
+/// Initial window size in logical pixels.
+const WINDOW_W: f32 = 1280.0;
+const WINDOW_H: f32 = 800.0;
+
 fn main() {
     let root = std::env::args_os()
         .nth(1)
@@ -16,7 +20,7 @@ fn main() {
         .unwrap_or_else(|| PathBuf::from("."));
 
     application().run(move |cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
+        let bounds = Bounds::centered(None, size(px(WINDOW_W), px(WINDOW_H)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
