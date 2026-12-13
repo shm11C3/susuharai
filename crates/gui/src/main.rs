@@ -1,4 +1,5 @@
-//! susuharai desktop app. Usage: `susuharai-gui [PATH]` (default: home directory).
+//! susuharai desktop app. Usage: `susuharai-gui [PATH] [--rules FILE]...`
+//! (default PATH: home directory). Rule files can also be added from the app.
 //!
 //! Release builds use the Windows GUI subsystem, so no console window opens
 //! next to the app. Debug builds keep the console for logs and panics.
@@ -13,6 +14,7 @@
 mod app;
 mod layout;
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use gpui::{
@@ -82,10 +84,39 @@ fn window_size(display: Option<DisplayId>, cx: &App) -> Size<Pixels> {
     )
 }
 
+/// Command-line arguments: `[PATH] [--rules FILE]...`.
+#[derive(Debug, Default)]
+struct Args {
+    root: Option<PathBuf>,
+    rule_files: Vec<PathBuf>,
+}
+
+impl Args {
+    fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Self, String> {
+        let mut parsed = Self::default();
+        let mut args = args.into_iter();
+        while let Some(arg) = args.next() {
+            if arg == "--rules" {
+                let file = args.next().ok_or("--rules needs a file")?;
+                parsed.rule_files.push(file.into());
+            } else if arg.to_string_lossy().starts_with("--") {
+                return Err(format!("unknown option {}", arg.display()));
+            } else if parsed.root.replace(arg.into()).is_some() {
+                return Err("give at most one folder to scan".to_owned());
+            }
+        }
+        Ok(parsed)
+    }
+}
+
 fn main() {
-    let root = std::env::args_os()
-        .nth(1)
-        .map(PathBuf::from)
+    let (args, args_error) = match Args::parse(std::env::args_os().skip(1)) {
+        Ok(args) => (args, None),
+        Err(e) => (Args::default(), Some(e)),
+    };
+    let rule_files = args.rule_files;
+    let root = args
+        .root
         .or_else(std::env::home_dir)
         .unwrap_or_else(|| PathBuf::from("."));
     // Absolute paths read better in the window and compare correctly with
@@ -109,7 +140,7 @@ fn main() {
                 }),
                 ..Default::default()
             },
-            move |_, cx| cx.new(|cx| app::SusuharaiApp::new(root, cx)),
+            move |_, cx| cx.new(|cx| app::SusuharaiApp::new(root, rule_files, args_error, cx)),
         )
         .detach();
         if choice.is_none() {
@@ -120,7 +151,34 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::DisplayChoice;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    use super::{Args, DisplayChoice};
+
+    fn parse(args: &[&str]) -> Result<Args, String> {
+        Args::parse(args.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn args_take_a_path_and_repeated_rule_files() {
+        let args = parse(&["~/dev", "--rules", "a.toml", "--rules", "b.toml"]).unwrap();
+        assert_eq!(args.root, Some(PathBuf::from("~/dev")));
+        assert_eq!(
+            args.rule_files,
+            [PathBuf::from("a.toml"), PathBuf::from("b.toml")]
+        );
+
+        let args = parse(&["--rules", "a.toml"]).unwrap();
+        assert_eq!(args.root, None);
+    }
+
+    #[test]
+    fn args_reject_a_missing_rule_file_or_unknown_flags() {
+        assert!(parse(&["--rules"]).is_err(), "--rules needs a file");
+        assert!(parse(&["--colour"]).is_err(), "unknown flags are errors");
+        assert!(parse(&["a", "b"]).is_err(), "only one path");
+    }
 
     #[test]
     fn display_choice_accepts_secondary_or_an_index() {

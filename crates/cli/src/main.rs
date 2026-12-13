@@ -9,7 +9,7 @@ use std::time::SystemTime;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use susuharai_core::clean::{self, Method};
-use susuharai_core::rules::{Env, Rule, RuleSet, Safety, builtin_rules, parse_rules};
+use susuharai_core::rules::{Env, Rule, RuleSet, Safety, load_rules};
 use susuharai_core::scan::{ScanResult, scan};
 use susuharai_core::suggest::{Suggestion, suggest};
 
@@ -91,14 +91,7 @@ struct RuleArgs {
 
 impl RuleArgs {
     fn load(&self) -> Result<Vec<Rule>> {
-        let mut rules = Vec::new();
-        for file in &self.files {
-            let text = std::fs::read_to_string(file)
-                .with_context(|| format!("reading {}", file.display()))?;
-            rules.extend(parse_rules(&text).with_context(|| format!("in {}", file.display()))?);
-        }
-        rules.extend(builtin_rules());
-        Ok(rules)
+        Ok(load_rules(&self.files)?)
     }
 }
 

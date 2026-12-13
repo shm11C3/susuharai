@@ -1,15 +1,17 @@
 //! The main window: treemap, suggestion list and status bar.
 
+use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{
-    AnyElement, Context, Hsla, Pixels, Rgba, SharedString, Window, div, prelude::*, px, rgb, rgba,
+    AnyElement, Context, Hsla, PathPromptOptions, Pixels, Rgba, SharedString, Window, div,
+    prelude::*, px, rgb, rgba,
 };
 use susuharai_core::clean::{self, Method, Outcome, Plan};
 use susuharai_core::format::{human_size, ratio};
-use susuharai_core::rules::{Env, RuleSet, Safety, builtin_rules};
+use susuharai_core::rules::{Env, RuleSet, Safety, load_rules};
 use susuharai_core::scan::{Node, scan};
 use susuharai_core::suggest::{Suggestion, suggest};
 use susuharai_core::treemap::Rect;
@@ -122,10 +124,19 @@ pub(crate) struct SusuharaiApp {
     /// Child indices from the scan root to the node shown in the treemap.
     focus: Vec<usize>,
     hover: Option<Hover>,
+    /// Extra rule files, used before the built-in rules.
+    rule_files: Vec<PathBuf>,
 }
 
 impl SusuharaiApp {
-    pub(crate) fn new(root_path: PathBuf, cx: &Context<'_, Self>) -> Self {
+    /// Opens the window and starts scanning `root_path`, unless the command
+    /// line could not be parsed (`args_error`), which is shown instead.
+    pub(crate) fn new(
+        root_path: PathBuf,
+        rule_files: Vec<PathBuf>,
+        args_error: Option<String>,
+        cx: &Context<'_, Self>,
+    ) -> Self {
         let mut app = Self {
             root_path,
             state: State::Scanning(Instant::now()),
@@ -133,9 +144,40 @@ impl SusuharaiApp {
             dialog: Dialog::Closed,
             focus: Vec::new(),
             hover: None,
+            rule_files,
         };
-        app.start_scan(cx);
+        match args_error {
+            Some(e) => app.state = State::Failed(e),
+            None => app.start_scan(cx),
+        }
         app
+    }
+
+    /// Lets the user pick rule files, adds them and rescans.
+    fn pick_rule_files(cx: &Context<'_, Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Add rules".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                add_paths(&mut this.rule_files, paths);
+                this.start_scan(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn clear_rule_files(&mut self, cx: &Context<'_, Self>) {
+        self.rule_files.clear();
+        self.start_scan(cx);
     }
 
     fn start_scan(&mut self, cx: &Context<'_, Self>) {
@@ -147,10 +189,11 @@ impl SusuharaiApp {
         self.hover = None;
 
         let path = self.root_path.clone();
+        let rule_files = self.rule_files.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { analyze(&path) })
+                .spawn(async move { analyze(&path, &rule_files) })
                 .await;
             this.update(cx, |this, cx| {
                 if !this.scans.is_current(id) {
@@ -243,9 +286,11 @@ impl SusuharaiApp {
     }
 }
 
-fn analyze(path: &Path) -> Result<Analysis, String> {
+fn analyze(path: &Path, rule_files: &[PathBuf]) -> Result<Analysis, String> {
+    // Rule files are checked first: a typo in one should not cost a scan.
+    let rules = load_rules(rule_files).map_err(|e| error_chain(&e))?;
+    let rules = RuleSet::new(rules, &Env::from_system());
     let result = scan(path).map_err(|e| format!("cannot scan {}: {e}", path.display()))?;
-    let rules = RuleSet::new(builtin_rules(), &Env::from_system());
     let mut suggestions = suggest(&result.root, &rules, SystemTime::now());
     suggestions.retain(|s| s.size >= MIN_SUGGESTION);
     let marks = Marks::new(&suggestions, &result.root.path);
@@ -398,6 +443,18 @@ impl SusuharaiApp {
             .border_color(rgb(color::BORDER))
             .child(div().font_weight(gpui::FontWeight::BOLD).child("susuharai"))
             .child(crumbs.flex_1())
+            .when(!self.rule_files.is_empty(), |bar| {
+                bar.child(muted(rules_label(self.rule_files.len()))).child(
+                    button("clear-rules", "Clear").on_click(cx.listener(|this, _, _, cx| {
+                        this.clear_rule_files(cx);
+                        cx.notify();
+                    })),
+                )
+            })
+            .child(
+                button("add-rules", "Rules…")
+                    .on_click(cx.listener(|_, _, _, cx| Self::pick_rule_files(cx))),
+            )
             .child(button("up", "Up").on_click(cx.listener(|this, _, _, cx| {
                 let mut chain = this.focus.clone();
                 chain.pop();
@@ -861,6 +918,35 @@ fn items(count: usize) -> String {
 }
 
 /// Label of the button that opens the cleanup dialog.
+/// Appends the paths that are not in `files` yet, keeping their order.
+fn add_paths(files: &mut Vec<PathBuf>, new: Vec<PathBuf>) {
+    for path in new {
+        if !files.contains(&path) {
+            files.push(path);
+        }
+    }
+}
+
+fn rules_label(count: usize) -> String {
+    if count == 1 {
+        "1 rule file".to_owned()
+    } else {
+        format!("{count} rule files")
+    }
+}
+
+/// An error and all its causes on one line, for showing in the window.
+fn error_chain(error: &dyn Error) -> String {
+    let mut text = error.to_string();
+    let mut cause = error.source();
+    while let Some(e) = cause {
+        text.push_str(": ");
+        text.push_str(&e.to_string());
+        cause = e.source();
+    }
+    text
+}
+
 fn delete_label(count: usize, bytes: u64) -> SharedString {
     if count == 0 {
         "Select items to clean".into()
@@ -957,7 +1043,38 @@ fn summary(s: Safety, bytes: u64) -> impl IntoElement {
 
 #[cfg(test)]
 mod tests {
-    use super::{Scans, confirm_note, delete_label, items};
+    use std::path::PathBuf;
+
+    use super::{Scans, add_paths, confirm_note, delete_label, error_chain, items, rules_label};
+
+    #[test]
+    fn added_rule_files_keep_their_order_without_duplicates() {
+        let mut files = vec![PathBuf::from("a.toml")];
+        add_paths(
+            &mut files,
+            vec![PathBuf::from("b.toml"), PathBuf::from("a.toml")],
+        );
+        assert_eq!(files, [PathBuf::from("a.toml"), PathBuf::from("b.toml")]);
+    }
+
+    #[test]
+    fn rules_label_counts_files() {
+        assert_eq!(rules_label(1), "1 rule file");
+        assert_eq!(rules_label(2), "2 rule files");
+    }
+
+    #[test]
+    fn error_chain_joins_every_cause() {
+        let inner = std::io::Error::other("disk on fire");
+        let outer = susuharai_core::rules::RuleError::Read {
+            path: PathBuf::from("x.toml"),
+            source: inner,
+        };
+        assert_eq!(
+            error_chain(&outer),
+            "cannot read rule file x.toml: disk on fire"
+        );
+    }
 
     #[test]
     fn confirm_note_warns_that_deleting_cannot_be_undone() {

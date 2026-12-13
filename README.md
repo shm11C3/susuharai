@@ -72,7 +72,9 @@ items unless `--include-review` is given, and never cleans `danger` items.
 Knowledge about what is safe to delete lives in TOML rules, not in code, so
 anyone can add one. The built-in set is in
 [`crates/core/rules/builtin.toml`](crates/core/rules/builtin.toml); pass your
-own with `--rules my-rules.toml` (your rules take precedence).
+own with `--rules my-rules.toml` (your rules take precedence). The desktop app
+takes the same option, and its **Rules…** button adds rule files while it
+runs; an invalid file is reported in the window.
 
 ```toml
 [[rule]]
