@@ -1,21 +1,22 @@
 # susuharai
 
-Find what is filling your disk, and what is safe to delete — with the reason.
+Find what is filling your disk, what is safe to delete, and why.
 
 Most disk analyzers show *what is big*. susuharai also tells you *whether you
 can delete it*, *why*, and *how*, and it is built so that an AI agent can
 read the same information and help you decide.
 
-> Status: early prototype. The core, the CLI and a first GPUI desktop app
-> work; scheduled scans, alerts and the MCP server are planned (see Roadmap).
+> [!NOTE]
+> Early prototype. The core, the CLI and a first GPUI desktop app work;
+> scheduled scans, alerts and the MCP server are planned (see
+> [Roadmap](#roadmap)).
 
 ### The name
 
 *Susuharai* (煤払い) is the Japanese year-end ritual of sweeping the soot and
 dust that gathered over the year from ceilings and household shrines, so the
-new year starts clean. It is less a chore than a calm habit of noticing what
-has piled up and letting it go — which is what this tool tries to make easy
-for your disk.
+new year starts clean. More than a chore, it is a habit of noticing what has
+piled up and letting it go. susuharai tries to make that easy for your disk.
 
 ## Quick start
 
@@ -50,7 +51,7 @@ Every suggestion carries:
 |---|---|
 | `safety` | `safe` (regenerated automatically), `review` (probably unneeded, you decide), `danger` (shown, never cleaned) |
 | `regenerable` | whether a tool recreates it (a build, `npm install`, …) |
-| `idle_days` | days since anything inside was modified — `0` means you are using it |
+| `idle_days` | days since anything inside was modified (`0` means it is in use) |
 | `reason` / `how_to_clean` | plain-language explanation and the recommended way to clean |
 
 `clean` never deletes without `--apply`, moves items to the trash unless
