@@ -25,7 +25,7 @@ cargo build --release
 susuharai scan ~/Develop            # largest entries
 susuharai suggest ~/Develop         # what can go, with safety levels
 susuharai clean ~/Develop           # preview only
-susuharai clean ~/Develop --apply   # move "safe" items to the trash
+susuharai clean ~/Develop --apply   # delete "safe" items for good
 ```
 
 ### Desktop app
@@ -41,9 +41,10 @@ zoom in, use the breadcrumbs or **Up** to go back, and click a suggestion in
 the side panel to jump to it.
 
 To clean, tick the suggestions you want gone (`safe` ones start ticked;
-`danger` ones cannot be ticked) and press **Move … to trash**. A dialog lists
-exactly what will be moved before anything happens, and the app rescans when
-you close the result.
+`danger` ones cannot be ticked) and press **Delete …**. A dialog lists
+exactly what will be deleted before anything happens. Items are deleted
+permanently rather than moved to the trash, so the space is freed at once.
+The app rescans when you close the result.
 
 Set `SUSUHARAI_DISPLAY=secondary` (or a display index such as `1`) to open
 the window on another display without taking focus.
@@ -62,9 +63,9 @@ Every suggestion carries:
 | `idle_days` | days since anything inside was modified (`0` means it is in use) |
 | `reason` / `how_to_clean` | plain-language explanation and the recommended way to clean |
 
-`clean` never deletes without `--apply`, moves items to the trash unless
-`--permanent` is given, cleans only `safe` items unless `--include-review` is
-given, and never cleans `danger` items.
+`clean` never deletes without `--apply`, deletes permanently unless `--trash`
+is given (the trash frees no space until it is emptied), cleans only `safe`
+items unless `--include-review` is given, and never cleans `danger` items.
 
 ## Rules
 
@@ -97,10 +98,10 @@ CLI. The principles:
 2. **Explanations travel with the data.** `reason`, `safety`, `regenerable`
    and `idle_days` let an agent reason about a suggestion and explain it to
    you, instead of guessing from a path.
-3. **The agent proposes, you decide.** Deleting needs an explicit `--apply`;
-   the default is the trash; `danger` is never cleaned. The planned MCP server
-   exposes read-only tools by default, and its clean tool only deletes items
-   from a plan you previewed.
+3. **The agent proposes, you decide.** Deleting needs an explicit `--apply`,
+   and without it you only see a preview; `danger` is never cleaned. The
+   planned MCP server exposes read-only tools by default, and its clean tool
+   only deletes items from a plan you previewed.
 4. **Context sized for a model.** A planned `susuharai agent-context` command
    summarizes drives, the largest folders, suggestions and growth trends in a
    compact form that fits an agent's context window.
@@ -129,7 +130,7 @@ layers over the same data.
 ## Roadmap
 
 - [x] GPUI desktop app: treemap and explained suggestion list (prototype)
-- [x] Clean from the desktop app (preview, then move to trash)
+- [x] Clean from the desktop app (preview, then delete)
 - [ ] `watch`: scheduled scans (Task Scheduler / launchd / systemd timer)
 - [ ] Alerts: low free space and sudden growth, as OS notifications
 - [ ] Scan history and diffs ("what grew this week")

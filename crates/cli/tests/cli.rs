@@ -73,16 +73,9 @@ fn clean_is_a_dry_run_unless_apply_is_given() {
     assert_eq!(v["dry_run"], true);
     assert!(target.exists(), "a dry run must not delete anything");
 
-    let v = run_json(&[
-        "clean",
-        root,
-        "--min-size",
-        "0",
-        "--apply",
-        "--permanent",
-        "--json",
-    ]);
+    let v = run_json(&["clean", root, "--min-size", "0", "--apply", "--json"]);
     assert_eq!(v["dry_run"], false);
+    assert_eq!(v["method"], "permanent", "deleting is the default");
     assert_eq!(v["freed"], 500);
     assert!(!target.exists(), "--apply should delete the build output");
     assert!(
@@ -107,4 +100,32 @@ fn rules_json_lists_builtin_rules() {
     let v = run_json(&["rules", "--json"]);
     let rules = v["rules"].as_array().unwrap();
     assert!(rules.iter().any(|r| r["id"] == "node-modules"), "{rules:?}");
+}
+
+#[test]
+fn clean_dry_run_names_the_method() {
+    let dir = fixture();
+    let root = dir.path().to_str().unwrap();
+    let text = |extra: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_susuharai"))
+            .args(["clean", root, "--min-size", "0"])
+            .args(extra)
+            .output()
+            .expect("run susuharai clean");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    let trash = text(&["--trash"]);
+    assert!(trash.contains("would trash"), "{trash}");
+    assert!(
+        trash.contains("Add --apply to move them to the trash."),
+        "{trash}"
+    );
+
+    let permanent = text(&[]);
+    assert!(permanent.contains("would delete"), "{permanent}");
+    assert!(
+        permanent.contains("Add --apply to delete them permanently."),
+        "{permanent}"
+    );
 }

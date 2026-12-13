@@ -73,9 +73,9 @@ struct Analysis {
 /// The cleanup dialog drawn over the window.
 enum Dialog {
     Closed,
-    /// Lists the selected items and asks before moving them.
+    /// Lists the selected items and asks before deleting them.
     Confirm,
-    /// The items are being moved to the trash.
+    /// The items are being deleted.
     Running,
     /// What happened to each item.
     Done(Vec<Outcome>),
@@ -217,7 +217,7 @@ impl SusuharaiApp {
         cx.notify();
     }
 
-    fn move_to_trash(&mut self, cx: &mut Context<'_, Self>) {
+    fn delete_selected(&mut self, cx: &mut Context<'_, Self>) {
         let State::Ready(a) = &self.state else { return };
         let items: Vec<Suggestion> = a.plan.selected().cloned().collect();
         self.dialog = Dialog::Running;
@@ -228,7 +228,7 @@ impl SusuharaiApp {
                 .background_executor()
                 .spawn(async move {
                     let refs: Vec<&Suggestion> = items.iter().collect();
-                    clean::apply(&refs, Method::Trash)
+                    clean::apply(&refs, Method::Permanent)
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -647,7 +647,7 @@ impl SusuharaiApp {
                     .child(
                         primary_button(
                             "open-clean",
-                            trash_label(a.plan.selected_count(), a.plan.selected_size()),
+                            delete_label(a.plan.selected_count(), a.plan.selected_size()),
                         )
                         .when(a.plan.selected_count() == 0, |b| {
                             b.opacity(DISABLED_OPACITY)
@@ -665,8 +665,8 @@ impl SusuharaiApp {
             Dialog::Closed => return None,
             Dialog::Confirm => Self::confirm_panel(&a.plan, cx),
             Dialog::Running => dialog_panel()
-                .child(dialog_title("Moving to the trash…"))
-                .child(muted(trash_label(
+                .child(dialog_title("Deleting…"))
+                .child(muted(delete_label(
                     a.plan.selected_count(),
                     a.plan.selected_size(),
                 )))
@@ -709,13 +709,10 @@ impl SusuharaiApp {
         });
         dialog_panel()
             .child(dialog_title(format!(
-                "Move {} to the trash?",
+                "Delete {} permanently?",
                 items(plan.selected_count())
             )))
-            .child(muted(format!(
-                "This frees {}. You can restore the items from the trash until you empty it.",
-                human_size(plan.selected_size())
-            )))
+            .child(muted(confirm_note(plan.selected_size())))
             .child(
                 div()
                     .id("plan-items")
@@ -737,17 +734,17 @@ impl SusuharaiApp {
                             .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
                     )
                     .child(
-                        primary_button("confirm-clean", "Move to trash".into())
-                            .on_click(cx.listener(|this, _, _, cx| this.move_to_trash(cx))),
+                        filled_button("confirm-clean", "Delete".into(), color::DANGER)
+                            .on_click(cx.listener(|this, _, _, cx| this.delete_selected(cx))),
                     ),
             )
             .into_any_element()
     }
 
     fn done_panel(outcomes: &[Outcome], cx: &Context<'_, Self>) -> AnyElement {
-        let moved: Vec<&Outcome> = outcomes.iter().filter(|o| o.ok).collect();
+        let deleted: Vec<&Outcome> = outcomes.iter().filter(|o| o.ok).collect();
         let failed: Vec<&Outcome> = outcomes.iter().filter(|o| !o.ok).collect();
-        let freed: u64 = moved.iter().map(|o| o.size).sum();
+        let freed: u64 = deleted.iter().map(|o| o.size).sum();
         let failures = failed.iter().map(|o| {
             div().text_xs().child(format!(
                 "{}: {}",
@@ -756,16 +753,13 @@ impl SusuharaiApp {
             ))
         });
         dialog_panel()
-            .child(dialog_title(format!(
-                "Moved {} to the trash",
-                items(moved.len())
-            )))
+            .child(dialog_title(format!("Deleted {}", items(deleted.len()))))
             .child(muted(format!("Freed {}.", human_size(freed))))
             .when(!failed.is_empty(), |d| {
                 d.child(
                     div()
                         .text_color(rgb(color::DANGER))
-                        .child(format!("{} could not be moved:", items(failed.len()))),
+                        .child(format!("{} could not be deleted:", items(failed.len()))),
                 )
                 .child(
                     div()
@@ -867,12 +861,20 @@ fn items(count: usize) -> String {
 }
 
 /// Label of the button that opens the cleanup dialog.
-fn trash_label(count: usize, bytes: u64) -> SharedString {
+fn delete_label(count: usize, bytes: u64) -> SharedString {
     if count == 0 {
         "Select items to clean".into()
     } else {
-        format!("Move {} ({}) to trash", items(count), human_size(bytes)).into()
+        format!("Delete {} ({})", items(count), human_size(bytes)).into()
     }
+}
+
+/// Tells the user, before they confirm, that deleting cannot be undone.
+fn confirm_note(bytes: u64) -> String {
+    format!(
+        "This frees {}. The items are deleted permanently and cannot be restored.",
+        human_size(bytes)
+    )
 }
 
 fn dialog_panel() -> gpui::Div {
@@ -901,6 +903,12 @@ fn muted(text: impl Into<SharedString>) -> impl IntoElement {
 
 /// The main action of a panel, filled with the "safe" color.
 fn primary_button(id: &'static str, label: SharedString) -> gpui::Stateful<gpui::Div> {
+    filled_button(id, label, color::SAFE)
+}
+
+/// A button filled with `bg`; the danger color marks an action that cannot
+/// be undone.
+fn filled_button(id: &'static str, label: SharedString, bg: u32) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .flex()
@@ -908,7 +916,7 @@ fn primary_button(id: &'static str, label: SharedString) -> gpui::Stateful<gpui:
         .px_3()
         .py_1()
         .rounded_md()
-        .bg(rgb(color::SAFE))
+        .bg(rgb(bg))
         .text_color(Hsla::black())
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .cursor_pointer()
@@ -949,14 +957,22 @@ fn summary(s: Safety, bytes: u64) -> impl IntoElement {
 
 #[cfg(test)]
 mod tests {
-    use super::{Scans, items, trash_label};
+    use super::{Scans, confirm_note, delete_label, items};
 
     #[test]
-    fn trash_label_counts_items_and_bytes() {
-        assert_eq!(trash_label(0, 0).as_ref(), "Select items to clean");
+    fn confirm_note_warns_that_deleting_cannot_be_undone() {
         assert_eq!(
-            trash_label(1, 2 * 1024 * 1024).as_ref(),
-            "Move 1 item (2.0 MiB) to trash"
+            confirm_note(1024),
+            "This frees 1.0 KiB. The items are deleted permanently and cannot be restored."
+        );
+    }
+
+    #[test]
+    fn delete_label_counts_items_and_bytes() {
+        assert_eq!(delete_label(0, 0).as_ref(), "Select items to clean");
+        assert_eq!(
+            delete_label(1, 2 * 1024 * 1024).as_ref(),
+            "Delete 1 item (2.0 MiB)"
         );
         assert_eq!(items(3), "3 items");
     }

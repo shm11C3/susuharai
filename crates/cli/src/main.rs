@@ -59,15 +59,17 @@ enum Command {
         /// Hide matches smaller than this many bytes.
         #[arg(long, default_value_t = DEFAULT_MIN_SIZE)]
         min_size: u64,
-        /// Actually delete. Without this flag nothing is touched.
+        /// Actually delete, permanently unless --trash is given. Without this
+        /// flag nothing is touched.
         #[arg(long)]
         apply: bool,
         /// Also clean items marked "review" (default: only "safe").
         #[arg(long)]
         include_review: bool,
-        /// Delete permanently instead of moving to the trash.
+        /// Move to the trash instead of deleting. The space comes back only
+        /// once the trash is emptied.
         #[arg(long)]
-        permanent: bool,
+        trash: bool,
         #[command(flatten)]
         output: OutputArgs,
     },
@@ -145,7 +147,7 @@ fn run(command: Command, out: &mut impl Write) -> Result<()> {
             min_size,
             apply,
             include_review,
-            permanent,
+            trash,
             output,
         } => {
             let (_, suggestions) = analyze(&path, &rules, min_size)?;
@@ -155,10 +157,10 @@ fn run(command: Command, out: &mut impl Write) -> Result<()> {
                 Safety::Safe
             };
             let selected = clean::select(&suggestions, max);
-            let method = if permanent {
-                Method::Permanent
-            } else {
+            let method = if trash {
                 Method::Trash
+            } else {
+                Method::Permanent
             };
             let outcomes = apply.then(|| clean::apply(&selected, method));
             output::print_clean(out, &selected, outcomes.as_deref(), method, output.format())

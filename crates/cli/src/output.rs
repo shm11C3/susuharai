@@ -219,12 +219,14 @@ pub(crate) fn print_clean(
     if format == Format::Json {
         return write_json(out, &report);
     }
+    let words = Words::of(method);
     match outcomes {
         None => {
             for s in selected {
                 writeln!(
                     out,
-                    "would delete {:>11}  {}",
+                    "would {:<6} {:>11}  {}",
+                    words.verb,
                     human_size(s.size),
                     s.path.display()
                 )?;
@@ -232,9 +234,10 @@ pub(crate) fn print_clean(
             let sum: u64 = selected.iter().map(|s| s.size).sum();
             writeln!(
                 out,
-                "\n{} in {} items. Add --apply to delete.",
+                "\n{} in {} items. Add --apply to {}.",
                 human_size(sum),
-                selected.len()
+                selected.len(),
+                words.apply_hint
             )?;
         }
         Some(outcomes) => {
@@ -242,7 +245,8 @@ pub(crate) fn print_clean(
                 match &o.error {
                     None => writeln!(
                         out,
-                        "deleted {:>11}  {}",
+                        "{} {:>11}  {}",
+                        words.done,
                         human_size(o.size),
                         o.path.display()
                     )?,
@@ -254,10 +258,44 @@ pub(crate) fn print_clean(
                     )?,
                 }
             }
-            writeln!(out, "\nfreed {}", human_size(freed))?;
+            let total = human_size(freed);
+            match method {
+                Method::Permanent => writeln!(out, "\nfreed {total}")?,
+                Method::Trash => writeln!(
+                    out,
+                    "\n{total} moved to the trash. Empty the trash to free the space."
+                )?,
+            }
         }
     }
     Ok(())
+}
+
+/// How `clean` describes what it does with each method.
+struct Words {
+    /// Follows "would" in a dry run.
+    verb: &'static str,
+    /// Follows "Add --apply to".
+    apply_hint: &'static str,
+    /// Marks an item that was cleaned.
+    done: &'static str,
+}
+
+impl Words {
+    const fn of(method: Method) -> Self {
+        match method {
+            Method::Permanent => Self {
+                verb: "delete",
+                apply_hint: "delete them permanently",
+                done: "deleted",
+            },
+            Method::Trash => Self {
+                verb: "trash",
+                apply_hint: "move them to the trash",
+                done: "trashed",
+            },
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -286,4 +324,43 @@ pub(crate) fn print_rules(out: &mut impl Write, rules: &[Rule], format: Format) 
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::{Format, Method, Outcome, print_clean};
+
+    fn applied(method: Method) -> String {
+        let outcome = Outcome {
+            path: PathBuf::from("target"),
+            size: 1024,
+            ok: true,
+            error: None,
+        };
+        let mut out = Vec::new();
+        print_clean(&mut out, &[], Some(&[outcome]), method, Format::Human).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn trashing_says_the_space_returns_only_after_emptying_the_trash() {
+        let text = applied(Method::Trash);
+
+        assert!(text.contains("trashed"), "{text}");
+        assert!(
+            text.contains("1.0 KiB moved to the trash. Empty the trash to free the space."),
+            "{text}"
+        );
+        assert!(!text.contains("freed"), "{text}");
+    }
+
+    #[test]
+    fn deleting_permanently_reports_the_freed_space() {
+        let text = applied(Method::Permanent);
+
+        assert!(text.contains("deleted"), "{text}");
+        assert!(text.contains("freed 1.0 KiB"), "{text}");
+    }
 }
