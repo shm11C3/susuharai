@@ -89,12 +89,30 @@ pub struct Rule {
 #[derive(Debug, thiserror::Error)]
 pub enum RuleError {
     /// The file is not valid TOML or does not have the rule shape.
-    #[error("invalid rule file: {0}")]
+    #[error(transparent)]
     Parse(#[from] toml::de::Error),
     /// A rule sets none, or more than one, of `paths`, `suffix` and
     /// `extension`. Carries the rule's id.
     #[error("rule `{0}` must set exactly one of paths, suffix or extension")]
     NoMatcher(String),
+    /// A rule file could not be read.
+    #[error("cannot read rule file {}", path.display())]
+    Read {
+        /// The file.
+        path: PathBuf,
+        /// Why it could not be read.
+        #[source]
+        source: std::io::Error,
+    },
+    /// A rule file was read but its contents are invalid.
+    #[error("invalid rule file {}", path.display())]
+    InFile {
+        /// The file.
+        path: PathBuf,
+        /// What is wrong with it.
+        #[source]
+        source: Box<Self>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -132,6 +150,30 @@ pub fn parse_rules(text: &str) -> Result<Vec<Rule>, RuleError> {
 /// Never in a released build: the built-in file is checked by a unit test.
 pub fn builtin_rules() -> Vec<Rule> {
     parse_rules(BUILTIN_RULES).expect("built-in rules are valid")
+}
+
+/// Reads the given rule files and appends the built-in rules. Rules from the
+/// files come first, so they take precedence over the built-in ones.
+///
+/// # Errors
+///
+/// Returns [`RuleError::Read`] for a file that cannot be read and
+/// [`RuleError::InFile`] for one whose contents are invalid.
+pub fn load_rules(files: &[PathBuf]) -> Result<Vec<Rule>, RuleError> {
+    let mut rules = Vec::new();
+    for path in files {
+        let text = std::fs::read_to_string(path).map_err(|source| RuleError::Read {
+            path: path.clone(),
+            source,
+        })?;
+        let parsed = parse_rules(&text).map_err(|source| RuleError::InFile {
+            path: path.clone(),
+            source: Box::new(source),
+        })?;
+        rules.extend(parsed);
+    }
+    rules.extend(builtin_rules());
+    Ok(rules)
 }
 
 /// Values used to expand `~` and `${VAR}` in rule paths.
@@ -305,6 +347,61 @@ mod tests {
         ids.dedup();
         assert_eq!(ids.len(), rules.len());
         assert!(rules.len() >= 5, "only {} built-in rules", rules.len());
+    }
+
+    const ONE_RULE: &str = r#"
+        [[rule]]
+        id = "mine"
+        name = "Mine"
+        category = "other"
+        safety = "review"
+        regenerable = false
+        reason = "x"
+        [rule.match]
+        suffix = ["mine"]
+    "#;
+
+    #[test]
+    fn rule_files_come_before_the_builtin_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("mine.toml");
+        fs::write(&file, ONE_RULE).unwrap();
+
+        let rules = load_rules(&[file]).unwrap();
+
+        assert_eq!(rules[0].id, "mine");
+        assert_eq!(rules.len(), builtin_rules().len() + 1);
+    }
+
+    #[test]
+    fn unreadable_or_invalid_rule_files_name_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.toml");
+        let err = load_rules(std::slice::from_ref(&missing)).unwrap_err();
+        assert!(
+            matches!(&err, RuleError::Read { path, .. } if *path == missing),
+            "{err:?}"
+        );
+
+        let broken = dir.path().join("broken.toml");
+        fs::write(&broken, "[[rule]").unwrap();
+        let err = load_rules(std::slice::from_ref(&broken)).unwrap_err();
+        assert!(
+            matches!(&err, RuleError::InFile { path, .. } if *path == broken),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("broken.toml"), "{err}");
+    }
+
+    #[test]
+    fn parse_errors_are_not_repeated_by_their_source() {
+        let err = parse_rules("[[rule]").unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("TOML parse error"), "{text}");
+        assert!(
+            std::error::Error::source(&err).is_none_or(|s| !text.contains(&s.to_string())),
+            "the cause is already part of the message: {text}"
+        );
     }
 
     #[test]

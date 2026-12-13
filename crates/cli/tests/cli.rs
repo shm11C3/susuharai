@@ -129,3 +129,27 @@ fn clean_dry_run_names_the_method() {
         "{permanent}"
     );
 }
+
+#[test]
+fn rule_files_are_listed_before_the_builtin_rules() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let file = dir.path().join("mine.toml");
+    fs::write(
+        &file,
+        r#"
+        [[rule]]
+        id = "mine"
+        name = "Mine"
+        category = "other"
+        safety = "review"
+        regenerable = false
+        reason = "x"
+        [rule.match]
+        suffix = ["mine"]
+        "#,
+    )
+    .expect("write rule file");
+
+    let v = run_json(&["rules", "--rules", file.to_str().unwrap(), "--json"]);
+    assert_eq!(v["rules"][0]["id"], "mine");
+}
