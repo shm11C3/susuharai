@@ -70,9 +70,30 @@ struct Hover {
     reclaimable: u64,
 }
 
+/// Numbers scans so that a result arriving after a newer scan has started
+/// is dropped instead of replacing the newer one.
+#[derive(Debug, Default)]
+struct Scans {
+    latest: u64,
+}
+
+impl Scans {
+    /// Registers a new scan and returns its id. Earlier ids stop being
+    /// current.
+    const fn start(&mut self) -> u64 {
+        self.latest += 1;
+        self.latest
+    }
+
+    const fn is_current(&self, id: u64) -> bool {
+        id == self.latest
+    }
+}
+
 pub(crate) struct SusuharaiApp {
     root_path: PathBuf,
     state: State,
+    scans: Scans,
     /// Child indices from the scan root to the node shown in the treemap.
     focus: Vec<usize>,
     hover: Option<Hover>,
@@ -83,6 +104,7 @@ impl SusuharaiApp {
         let mut app = Self {
             root_path,
             state: State::Scanning(Instant::now()),
+            scans: Scans::default(),
             focus: Vec::new(),
             hover: None,
         };
@@ -92,6 +114,7 @@ impl SusuharaiApp {
 
     fn start_scan(&mut self, cx: &Context<'_, Self>) {
         let started = Instant::now();
+        let id = self.scans.start();
         self.state = State::Scanning(started);
         self.focus.clear();
         self.hover = None;
@@ -103,6 +126,9 @@ impl SusuharaiApp {
                 .spawn(async move { analyze(&path) })
                 .await;
             this.update(cx, |this, cx| {
+                if !this.scans.is_current(id) {
+                    return;
+                }
                 this.state = match result {
                     Ok(mut a) => {
                         a.elapsed = started.elapsed();
@@ -121,7 +147,7 @@ impl SusuharaiApp {
                 cx.background_executor().timer(TICK).await;
                 let scanning = this.update(cx, |this, cx| {
                     cx.notify();
-                    matches!(this.state, State::Scanning(_))
+                    this.scans.is_current(id) && matches!(this.state, State::Scanning(_))
                 });
                 if !scanning.unwrap_or(false) {
                     break;
@@ -563,4 +589,22 @@ fn summary(s: Safety, bytes: u64) -> impl IntoElement {
         .gap_1()
         .child(badge(s))
         .child(human_size(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Scans;
+
+    #[test]
+    fn only_the_latest_scan_is_current() {
+        let mut scans = Scans::default();
+        let first = scans.start();
+        let second = scans.start();
+
+        assert!(
+            !scans.is_current(first),
+            "a superseded scan must be ignored"
+        );
+        assert!(scans.is_current(second), "the latest scan is shown");
+    }
 }
