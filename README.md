@@ -138,7 +138,9 @@ layers over the same data.
 - [ ] Scan history and diffs ("what grew this week")
 - [ ] `susuharai mcp`: MCP server for AI agents; `agent-context`
 - [ ] Faster scanning on NTFS (MFT), hard-link aware sizes
-- [ ] More rules: Docker, WSL, Gradle, pip, Go module cache, Xcode, browser caches
+- [x] More rules: Gradle, Maven, Python venvs, pip, Go, Cargo registry, Yarn,
+      pnpm, JS framework caches, Xcode, Docker, browser caches
+      (WSL disks are covered by the virtual-disk rule)
 
 ## License
 

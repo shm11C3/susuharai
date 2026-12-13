@@ -481,6 +481,137 @@ mod tests {
         assert_eq!(hit.map(|r| r.id.as_str()), Some("nuget-cache"));
     }
 
+    /// Every location of every path rule is matched by that rule, so no
+    /// earlier rule shadows it.
+    #[test]
+    fn every_path_rule_matches_its_own_locations() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env {
+            home: Some(dir.path().join("home")),
+            vars: ["LOCALAPPDATA", "TEMP"]
+                .map(|v| (v.to_owned(), dir.path().join(v).display().to_string()))
+                .into(),
+        };
+        let set = RuleSet::new(builtin_rules(), &env);
+        for rule in builtin_rules() {
+            for pattern in &rule.matcher.paths {
+                let path = env.expand(pattern).unwrap();
+                let hit = set.match_node(&dir_node(path, u64::MAX));
+                assert_eq!(hit.map(|r| &r.id), Some(&rule.id), "{pattern}");
+            }
+        }
+    }
+
+    #[test]
+    fn new_package_caches_are_known() {
+        let ids: Vec<String> = builtin_rules().into_iter().map(|r| r.id).collect();
+        for id in [
+            "gradle-cache",
+            "maven-repository",
+            "pip-cache",
+            "go-module-cache",
+            "go-build-cache",
+            "cargo-registry",
+            "yarn-cache",
+            "pnpm-store",
+            "xcode-derived-data",
+            "xcode-device-support",
+            "docker-desktop-disk",
+            "docker-engine-data",
+        ] {
+            assert!(ids.iter().any(|i| i == id), "missing rule {id}");
+        }
+    }
+
+    #[test]
+    fn maven_repository_needs_review_for_locally_installed_artifacts() {
+        let rule = builtin_rules()
+            .into_iter()
+            .find(|r| r.id == "maven-repository")
+            .unwrap();
+        assert_eq!(rule.safety, Safety::Review);
+    }
+
+    #[test]
+    fn browser_caches_kept_apart_from_the_profile_are_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env {
+            home: Some(dir.path().to_path_buf()),
+            vars: HashMap::new(),
+        };
+        let set = RuleSet::new(builtin_rules(), &env);
+        for cache in [".cache/google-chrome", "Library/Caches/Google/Chrome"] {
+            let hit = set.match_node(&dir_node(dir.path().join(cache), 1));
+            assert_eq!(
+                hit.map(|r| r.id.as_str()),
+                Some("browser-cache-dir"),
+                "{cache}"
+            );
+        }
+    }
+
+    /// Creates `files` under a temp dir and returns the id of the rule that
+    /// matches `dir`, or an empty string.
+    fn match_in_tree(files: &[&str], dir: &str) -> String {
+        let root = tempfile::tempdir().unwrap();
+        for f in files {
+            let path = root.path().join(f);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+        }
+        let path = root.path().join(dir);
+        fs::create_dir_all(&path).unwrap();
+        let set = RuleSet::new(builtin_rules(), &Env::default());
+        set.match_node(&dir_node(path, 1))
+            .map_or_else(String::new, |r| r.id.clone())
+    }
+
+    #[test]
+    fn project_outputs_match_only_next_to_their_project_file() {
+        let cases = [
+            (
+                &["app/build.gradle.kts"][..],
+                "app/build",
+                "gradle-build-output",
+            ),
+            (&["app/pom.xml"], "app/target", "maven-target"),
+            (&["py/.venv/pyvenv.cfg"], "py/.venv", "python-venv"),
+            (&["web/package.json"], "web/.next", "js-framework-cache"),
+            (
+                &["web/package.json"],
+                "web/.angular/cache",
+                "js-framework-cache",
+            ),
+            (
+                &["Chrome/User Data/Default/Preferences"],
+                "Chrome/User Data/Default/Cache/Cache_Data",
+                "chromium-cache",
+            ),
+            (
+                &["Chrome/User Data/Profile 1/Preferences"],
+                "Chrome/User Data/Profile 1/Code Cache",
+                "chromium-cache",
+            ),
+            (
+                &["Firefox/Profiles/x.default/startupCache/a"],
+                "Firefox/Profiles/x.default/cache2",
+                "firefox-cache",
+            ),
+        ];
+        for (files, dir, id) in cases {
+            assert_eq!(match_in_tree(files, dir), id, "{dir}");
+        }
+        for dir in [
+            "app/build",
+            "app/target",
+            "py/.venv",
+            "web/.next",
+            "x/cache2",
+        ] {
+            assert_eq!(match_in_tree(&[], dir), "", "{dir} without a marker");
+        }
+    }
+
     #[test]
     fn min_size_filters_small_files() {
         let set = RuleSet::new(builtin_rules(), &Env::default());

@@ -40,6 +40,54 @@ suffix = ["node_modules"]
 markers = ["../package.json"]
 
 [[rule]]
+id = "gradle-build-output"
+name = "Gradle build output"
+category = "build-artifact"
+safety = "safe"
+regenerable = true
+reason = "Compiled output of a Gradle project. The next build recreates it."
+how_to_clean = "Run `gradle clean` (or `./gradlew clean`), or delete the folder."
+[rule.match]
+suffix = ["build"]
+markers = ["../build.gradle", "../build.gradle.kts"]
+
+[[rule]]
+id = "maven-target"
+name = "Maven build output"
+category = "build-artifact"
+safety = "safe"
+regenerable = true
+reason = "Compiled output of a Maven project. The next build recreates it."
+how_to_clean = "Run `mvn clean`, or delete the folder."
+[rule.match]
+suffix = ["target"]
+markers = ["../pom.xml"]
+
+[[rule]]
+id = "python-venv"
+name = "Python virtual environment"
+category = "build-artifact"
+safety = "review"
+regenerable = true
+reason = "Packages installed for a Python project. They can be installed again, but only if the project lists them (requirements.txt, pyproject.toml)."
+how_to_clean = "Check that the project lists its dependencies, delete the folder, then recreate it (`python -m venv .venv` and install, or `uv sync`)."
+[rule.match]
+suffix = [".venv", "venv"]
+markers = ["pyvenv.cfg"]
+
+[[rule]]
+id = "js-framework-cache"
+name = "JavaScript framework build cache"
+category = "build-artifact"
+safety = "safe"
+regenerable = true
+reason = "Build output and caches of Next.js, Nuxt, Turborepo, Parcel or Angular. The next build or dev server recreates them."
+how_to_clean = "Delete the folder while the dev server is stopped."
+[rule.match]
+suffix = [".next", ".nuxt", ".turbo", ".parcel-cache", ".angular/cache"]
+markers = ["../package.json", "../../package.json"]
+
+[[rule]]
 id = "cargo-build-dir"
 name = "Shared Cargo build directory"
 category = "build-artifact"
@@ -71,6 +119,186 @@ reason = "Downloaded .NET packages. Restore downloads them again."
 how_to_clean = "dotnet nuget locals all --clear"
 [rule.match]
 paths = ["~/.nuget/packages"]
+
+[[rule]]
+id = "gradle-cache"
+name = "Gradle cache"
+category = "package-cache"
+safety = "safe"
+regenerable = true
+reason = "Dependencies and build caches downloaded by Gradle. Builds download them again."
+how_to_clean = "Stop the Gradle daemons (`gradle --stop`), then delete the folder."
+[rule.match]
+paths = ["~/.gradle/caches"]
+
+[[rule]]
+id = "maven-repository"
+name = "Maven local repository"
+category = "package-cache"
+safety = "review"
+regenerable = true
+reason = "Artifacts downloaded by Maven, plus any you installed yourself with `mvn install`. Downloaded ones come back on the next build; locally installed ones may exist nowhere else."
+how_to_clean = "Check for artifacts you installed yourself first. Remove old versions with `mvn dependency:purge-local-repository`, or delete the folder if every artifact can be downloaded again."
+[rule.match]
+paths = ["~/.m2/repository"]
+
+[[rule]]
+id = "pip-cache"
+name = "pip cache"
+category = "package-cache"
+safety = "safe"
+regenerable = true
+reason = "Downloaded Python packages and built wheels. pip downloads them again when needed."
+how_to_clean = "pip cache purge"
+[rule.match]
+paths = ["${LOCALAPPDATA}/pip/Cache", "~/.cache/pip", "~/Library/Caches/pip"]
+
+[[rule]]
+id = "go-module-cache"
+name = "Go module cache"
+category = "package-cache"
+safety = "safe"
+regenerable = true
+reason = "Downloaded Go modules. The go command downloads them again."
+how_to_clean = "go clean -modcache (the files are read-only, so deleting them by hand often fails)"
+[rule.match]
+paths = ["~/go/pkg/mod"]
+
+[[rule]]
+id = "go-build-cache"
+name = "Go build cache"
+category = "package-cache"
+safety = "safe"
+regenerable = true
+reason = "Compiled Go packages and test results. Builds recreate them."
+how_to_clean = "go clean -cache"
+[rule.match]
+paths = ["${LOCALAPPDATA}/go-build", "~/.cache/go-build", "~/Library/Caches/go-build"]
+
+[[rule]]
+id = "cargo-registry"
+name = "Cargo registry cache"
+category = "package-cache"
+safety = "safe"
+regenerable = true
+reason = "Downloaded crates and their unpacked sources. Cargo downloads them again; builds need network access until it has."
+how_to_clean = "Delete the folder, or use `cargo cache --autoclean` from the cargo-cache tool."
+[rule.match]
+paths = ["~/.cargo/registry/cache", "~/.cargo/registry/src"]
+
+[[rule]]
+id = "yarn-cache"
+name = "Yarn cache"
+category = "package-cache"
+safety = "safe"
+regenerable = true
+reason = "Packages downloaded by Yarn. It downloads them again when needed."
+how_to_clean = "yarn cache clean"
+[rule.match]
+paths = ["${LOCALAPPDATA}/Yarn/Cache", "~/.cache/yarn", "~/Library/Caches/Yarn"]
+
+[[rule]]
+id = "pnpm-store"
+name = "pnpm store"
+category = "package-cache"
+safety = "safe"
+regenerable = true
+reason = "Packages shared by pnpm projects. Projects keep working, and pnpm downloads missing packages on the next install."
+how_to_clean = "pnpm store prune removes packages no project uses; delete the folder to drop everything."
+[rule.match]
+paths = ["${LOCALAPPDATA}/pnpm/store", "~/.local/share/pnpm/store", "~/Library/pnpm/store"]
+
+[[rule]]
+id = "xcode-derived-data"
+name = "Xcode DerivedData"
+category = "build-artifact"
+safety = "safe"
+regenerable = true
+reason = "Build output and indexes of Xcode projects. Xcode recreates them on the next build."
+how_to_clean = "Quit Xcode, then delete the folder."
+[rule.match]
+paths = ["~/Library/Developer/Xcode/DerivedData"]
+
+[[rule]]
+id = "xcode-device-support"
+name = "Xcode device support files"
+category = "package-cache"
+safety = "review"
+regenerable = true
+reason = "Debug symbols copied from each iOS version you connected. Xcode copies them again when that device connects."
+how_to_clean = "Delete folders for iOS versions you no longer debug on."
+[rule.match]
+paths = ["~/Library/Developer/Xcode/iOS DeviceSupport"]
+
+[[rule]]
+id = "chromium-cache"
+name = "Browser cache (Chrome, Edge and other Chromium apps)"
+category = "temp"
+safety = "safe"
+regenerable = true
+reason = "Web content cached by a Chromium browser or app. It downloads it again; pages may load slower at first."
+how_to_clean = "Close the browser or app, then delete the folder, or clear the cache in its settings."
+[rule.match]
+suffix = ["Cache/Cache_Data", "Code Cache"]
+markers = ["../Preferences", "../../Preferences"]
+
+[[rule]]
+id = "browser-cache-dir"
+name = "Browser cache (Linux and macOS)"
+category = "temp"
+safety = "safe"
+regenerable = true
+reason = "Web content cached by a browser. On Linux and macOS it lives apart from the profile, so deleting it keeps bookmarks, logins and settings. The browser downloads it again."
+how_to_clean = "Close the browser, then delete the folder, or clear the cache in its settings."
+[rule.match]
+paths = [
+  "~/.cache/google-chrome",
+  "~/.cache/chromium",
+  "~/.cache/microsoft-edge",
+  "~/.cache/BraveSoftware",
+  "~/Library/Caches/Google/Chrome",
+  "~/Library/Caches/Chromium",
+  "~/Library/Caches/Microsoft Edge",
+  "~/Library/Caches/BraveSoftware",
+]
+
+[[rule]]
+id = "firefox-cache"
+name = "Firefox cache"
+category = "temp"
+safety = "safe"
+regenerable = true
+reason = "Web content cached by Firefox. It downloads it again; pages may load slower at first."
+how_to_clean = "Close Firefox, then delete the folder, or clear the cache in its settings."
+[rule.match]
+suffix = ["cache2"]
+markers = ["../startupCache"]
+
+[[rule]]
+id = "docker-desktop-disk"
+name = "Docker Desktop disk image"
+category = "virtual-disk"
+safety = "review"
+regenerable = false
+reason = "Holds every Docker image, container, volume and build cache. It grows but does not shrink by itself when they are removed."
+how_to_clean = "Run `docker system prune` (add `-a` for unused images, `--volumes` for unused volumes), then compact the image. Never delete the file unless you can lose all containers, images and volumes."
+[rule.match]
+paths = [
+  "${LOCALAPPDATA}/Docker/wsl/disk/docker_data.vhdx",
+  "${LOCALAPPDATA}/Docker/wsl/data/ext4.vhdx",
+  "~/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw",
+]
+
+[[rule]]
+id = "docker-engine-data"
+name = "Docker Engine data"
+category = "virtual-disk"
+safety = "review"
+regenerable = false
+reason = "Images, containers, volumes and build cache of the Docker Engine."
+how_to_clean = "Run `docker system prune` (add `-a` for unused images, `--volumes` for unused volumes). Never delete the folder by hand."
+[rule.match]
+paths = ["/var/lib/docker"]
 
 [[rule]]
 id = "temp-dir"
