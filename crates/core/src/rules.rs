@@ -279,14 +279,21 @@ fn matches(rule: &Rule, paths: &[PathBuf], node: &Node) -> bool {
         })
 }
 
+/// The names along `path`, with `.` dropped and `..` removing the name
+/// before it, so `a/../b` and `b` give the same list.
 fn normal_components(path: &Path) -> Vec<String> {
-    path.components()
-        .filter_map(|c| match c {
-            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
-            Component::Prefix(p) => Some(p.as_os_str().to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect()
+    let mut parts = Vec::new();
+    for c in path.components() {
+        match c {
+            Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
+            Component::Prefix(p) => parts.push(p.as_os_str().to_string_lossy().into_owned()),
+            Component::ParentDir => {
+                parts.pop();
+            }
+            Component::RootDir | Component::CurDir => {}
+        }
+    }
+    parts
 }
 
 fn ends_with(path: &Path, suffix: &str) -> bool {
@@ -307,6 +314,18 @@ fn ends_with(path: &Path, suffix: &str) -> bool {
 pub(crate) fn path_starts_with(path: &Path, prefix: &Path) -> bool {
     let (path, prefix) = (normal_components(path), normal_components(prefix));
     path.len() >= prefix.len() && path.iter().zip(&prefix).all(|(a, b)| eq_name(a, b))
+}
+
+/// A string that is equal for two paths exactly when [`same_path`] holds,
+/// for use as a key.
+pub(crate) fn path_key(path: &Path) -> String {
+    let parts = normal_components(path);
+    let key = parts.join("/");
+    if cfg!(any(windows, target_os = "macos")) {
+        key.to_ascii_lowercase()
+    } else {
+        key
+    }
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
@@ -434,6 +453,22 @@ mod tests {
             Some(PathBuf::from("/var/cache/x"))
         );
         assert_eq!(env.expand("${MISSING}/x"), None);
+    }
+
+    #[test]
+    fn path_keys_resolve_parent_components() {
+        assert_eq!(
+            path_key(Path::new("/tmp/a/../b")),
+            path_key(Path::new("/tmp/b"))
+        );
+        assert_ne!(
+            path_key(Path::new("/tmp/a/../b")),
+            path_key(Path::new("/tmp/a/b"))
+        );
+        assert_eq!(
+            path_key(Path::new("/tmp/./b")),
+            path_key(Path::new("/tmp/b"))
+        );
     }
 
     #[test]

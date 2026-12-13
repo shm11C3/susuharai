@@ -26,6 +26,8 @@ susuharai scan ~/Develop            # largest entries
 susuharai suggest ~/Develop         # what can go, with safety levels
 susuharai clean ~/Develop           # preview only
 susuharai clean ~/Develop --apply   # delete "safe" items for good
+susuharai snapshot ~/Develop        # save sizes to the history
+susuharai diff ~/Develop            # what grew since a week ago
 ```
 
 ### Desktop app
@@ -66,6 +68,17 @@ Every suggestion carries:
 `clean` never deletes without `--apply`, deletes permanently unless `--trash`
 is given (the trash frees no space until it is emptied), cleans only `safe`
 items unless `--include-review` is given, and never cleans `danger` items.
+
+## History
+
+`susuharai snapshot <path>` saves the sizes of the folders and files of
+1 MiB or more, down to three levels below the path. `susuharai history <path>`
+lists the snapshots, and `susuharai diff <path>` shows what grew or shrank
+since the snapshot taken a week before the newest (`--since <days>` to change
+that). Snapshots live in `%LOCALAPPDATA%\susuharai` on Windows,
+`~/Library/Application Support/susuharai` on macOS and
+`~/.local/share/susuharai` elsewhere; set `SUSUHARAI_DATA_DIR` to move them.
+The newest 400 per path are kept.
 
 ## Rules
 
@@ -135,7 +148,7 @@ layers over the same data.
 - [x] Clean from the desktop app (preview, then delete)
 - [ ] `watch`: scheduled scans (Task Scheduler / launchd / systemd timer)
 - [ ] Alerts: low free space and sudden growth, as OS notifications
-- [ ] Scan history and diffs ("what grew this week")
+- [x] Scan history and diffs ("what grew this week")
 - [ ] `susuharai mcp`: MCP server for AI agents; `agent-context`
 - [ ] Faster scanning on NTFS (MFT), hard-link aware sizes
 - [x] More rules: Gradle, Maven, Python venvs, pip, Go, Cargo registry, Yarn,
