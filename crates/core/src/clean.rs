@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::rules::Safety;
+use crate::rules::{Safety, path_starts_with};
 use crate::suggest::Suggestion;
 
 /// How to delete.
@@ -40,8 +40,9 @@ pub fn select(suggestions: &[Suggestion], max_safety: Safety) -> Vec<&Suggestion
 
 /// The items a user has chosen to delete, out of a list of suggestions.
 ///
-/// `Danger` suggestions are left out, so they can never be selected. The
-/// selection keeps the order of the suggestions (largest first).
+/// `Danger` suggestions are left out, so they can never be selected, and
+/// items can be locked when they cannot be deleted right now. The selection
+/// keeps the order of the suggestions (largest first).
 #[derive(Debug, Clone, Default)]
 pub struct Plan {
     entries: Vec<PlanEntry>,
@@ -50,7 +51,15 @@ pub struct Plan {
 #[derive(Debug, Clone)]
 struct PlanEntry {
     item: Suggestion,
-    selected: bool,
+    mark: Mark,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mark {
+    Selected,
+    Unselected,
+    /// Cannot be selected, for example because a running program uses it.
+    Locked,
 }
 
 impl Plan {
@@ -62,7 +71,11 @@ impl Plan {
             .filter(|s| s.safety < Safety::Danger)
             .map(|s| PlanEntry {
                 item: s.clone(),
-                selected: s.safety <= preselect,
+                mark: if s.safety <= preselect {
+                    Mark::Selected
+                } else {
+                    Mark::Unselected
+                },
             })
             .collect();
         Self { entries }
@@ -75,21 +88,47 @@ impl Plan {
             .iter_mut()
             .find(|e| e.item.path == path)
             .is_some_and(|e| {
-                e.selected = !e.selected;
-                e.selected
+                e.mark = match e.mark {
+                    Mark::Selected => Mark::Unselected,
+                    Mark::Unselected => Mark::Selected,
+                    Mark::Locked => Mark::Locked,
+                };
+                e.mark == Mark::Selected
             })
+    }
+
+    /// Deselects and locks every item that contains `inner`, such as the
+    /// folder holding the running program, which the OS will not let go of.
+    pub fn lock_containing(&mut self, inner: &Path) {
+        for e in &mut self.entries {
+            if path_starts_with(inner, &e.item.path) {
+                e.mark = Mark::Locked;
+            }
+        }
     }
 
     /// Whether the item at `path` is selected.
     pub fn is_selected(&self, path: &Path) -> bool {
+        self.has_mark(path, Mark::Selected)
+    }
+
+    /// Whether the item at `path` is locked by [`Plan::lock_containing`].
+    pub fn is_locked(&self, path: &Path) -> bool {
+        self.has_mark(path, Mark::Locked)
+    }
+
+    fn has_mark(&self, path: &Path, mark: Mark) -> bool {
         self.entries
             .iter()
-            .any(|e| e.selected && e.item.path == path)
+            .any(|e| e.mark == mark && e.item.path == path)
     }
 
     /// The selected items, largest first.
     pub fn selected(&self) -> impl Iterator<Item = &Suggestion> {
-        self.entries.iter().filter(|e| e.selected).map(|e| &e.item)
+        self.entries
+            .iter()
+            .filter(|e| e.mark == Mark::Selected)
+            .map(|e| &e.item)
     }
 
     /// Number of selected items.
@@ -200,6 +239,31 @@ mod tests {
         assert!(!plan.toggle(Path::new("zzz")), "unknown paths are ignored");
 
         assert_eq!(selected_paths(&plan), [PathBuf::from("b")]);
+    }
+
+    #[test]
+    fn locking_deselects_items_that_contain_the_path_and_keeps_them_off() {
+        let items = [
+            suggestion(PathBuf::from("/p/target/release"), Safety::Safe),
+            suggestion(PathBuf::from("/p/target/debug"), Safety::Safe),
+        ];
+        let mut plan = Plan::new(&items, Safety::Safe);
+
+        plan.lock_containing(Path::new("/p/target/release/app.exe"));
+
+        assert!(
+            plan.is_locked(Path::new("/p/target/release")),
+            "release holds the exe"
+        );
+        assert!(
+            !plan.is_locked(Path::new("/p/target/debug")),
+            "debug does not"
+        );
+        assert!(
+            !plan.toggle(Path::new("/p/target/release")),
+            "a locked item cannot be selected"
+        );
+        assert_eq!(selected_paths(&plan), [PathBuf::from("/p/target/debug")]);
     }
 
     #[test]

@@ -88,6 +88,9 @@ fn main() {
         .map(PathBuf::from)
         .or_else(std::env::home_dir)
         .unwrap_or_else(|| PathBuf::from("."));
+    // Absolute paths read better in the window and compare correctly with
+    // the running executable's path.
+    let root = std::path::absolute(&root).unwrap_or(root);
     let choice = std::env::var(DISPLAY_ENV)
         .ok()
         .and_then(|v| DisplayChoice::parse(&v));

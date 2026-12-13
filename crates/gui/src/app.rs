@@ -249,7 +249,12 @@ fn analyze(path: &Path) -> Result<Analysis, String> {
     let mut suggestions = suggest(&result.root, &rules, SystemTime::now());
     suggestions.retain(|s| s.size >= MIN_SUGGESTION);
     let marks = Marks::new(&suggestions, &result.root.path);
-    let plan = Plan::new(&suggestions, Safety::Safe);
+    let mut plan = Plan::new(&suggestions, Safety::Safe);
+    // Windows will not move a folder whose program is running, so the
+    // folder holding this app cannot be cleaned while it is open.
+    if let Ok(exe) = std::env::current_exe() {
+        plan.lock_containing(&exe);
+    }
     Ok(Analysis {
         root: Arc::new(result.root),
         suggestions,
@@ -510,8 +515,10 @@ impl SusuharaiApp {
     ) -> impl IntoElement {
         let target = s.path.clone();
         let toggle_path = s.path.clone();
+        let locked = plan.is_locked(&s.path);
         let check = match (s.safety, plan.is_selected(&s.path)) {
             (Safety::Danger, _) => Check::Disabled,
+            _ if locked => Check::Disabled,
             (_, true) => Check::On,
             (_, false) => Check::Off,
         };
@@ -574,6 +581,14 @@ impl SusuharaiApp {
                     .line_clamp(2)
                     .child(s.reason.clone()),
             )
+            .when(locked, |d| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(color::REVIEW))
+                        .child("Contains this running app. Close it to clean this folder."),
+                )
+            })
     }
 
     fn sidebar(a: &Analysis, cx: &Context<'_, Self>) -> impl IntoElement {
