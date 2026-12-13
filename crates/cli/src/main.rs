@@ -300,7 +300,7 @@ fn run(command: Command, out: &mut impl Write) -> Result<()> {
         Command::Snapshot { path, output } => {
             let path = absolute(&path)?;
             let result = scan_path(&path)?;
-            let snapshot = Snapshot::from_tree(&result.root, unix_now(), DEFAULT_DEPTH);
+            let snapshot = Snapshot::from_scan(&result, unix_now(), DEFAULT_DEPTH);
             let file = store()?.save(&snapshot)?;
             output::print_snapshot_saved(out, &snapshot, &file, output.format())
         }
@@ -349,10 +349,8 @@ fn run(command: Command, out: &mut impl Write) -> Result<()> {
 fn watch(args: &WatchArgs, out: &mut impl Write) -> Result<()> {
     let path = absolute(&args.path)?;
     if args.install || args.uninstall {
-        let mut job_args = vec!["watch".to_owned(), path.display().to_string()];
-        job_args.extend(args.thresholds.to_args());
         let program = std::env::current_exe().context("cannot find this program")?;
-        let job = schedule::Job::new(&path, program, job_args);
+        let job = schedule::Job::new(&path, program, job_args(args, &path));
         let done = if args.install {
             schedule::install(&job, args.every)?
         } else {
@@ -362,11 +360,18 @@ fn watch(args: &WatchArgs, out: &mut impl Write) -> Result<()> {
         return Ok(());
     }
     let result = scan_path(&path)?;
-    let snapshot = Snapshot::from_tree(&result.root, unix_now(), DEFAULT_DEPTH);
-    let store = store()?;
-    store.save(&snapshot)?;
+    let snapshot = Snapshot::from_scan(&result, unix_now(), DEFAULT_DEPTH);
+    // The history may live on the very drive that is full, so a failed save
+    // must not stop the alerts; it is reported after them.
+    let saved = store().and_then(|store| {
+        store.save(&snapshot)?;
+        Ok(store.list(&path)?)
+    });
+    let history = saved
+        .as_deref()
+        .unwrap_or_else(|_| std::slice::from_ref(&snapshot));
     let space = disk_space(&path).ok();
-    let alerts = check(space, &store.list(&path)?, &args.thresholds.thresholds());
+    let alerts = check(space, history, &args.thresholds.thresholds());
     if !args.no_notify {
         let title = format!("susuharai: {}", path.display());
         for alert in &alerts {
@@ -375,7 +380,10 @@ fn watch(args: &WatchArgs, out: &mut impl Write) -> Result<()> {
             let _ = notify::send(&title, &alert.message());
         }
     }
-    output::print_watch(out, &path, space, &alerts, args.output.format())
+    output::print_watch(out, &path, space, &alerts, args.output.format())?;
+    saved
+        .map(|_| ())
+        .context("the alerts were reported, but the snapshot could not be saved")
 }
 
 fn agent_context(args: &AgentContextArgs, out: &mut impl Write) -> Result<()> {
@@ -401,6 +409,16 @@ fn agent_context(args: &AgentContextArgs, out: &mut impl Write) -> Result<()> {
     output::print_agent_context(out, &context, args.output.format())
 }
 
+/// The command line a scheduled run uses: the same path, thresholds and
+/// notification choice, without the install options.
+fn job_args(args: &WatchArgs, path: &Path) -> Vec<String> {
+    let mut job = vec!["watch".to_owned(), path.display().to_string()];
+    job.extend(args.thresholds.to_args());
+    if args.no_notify {
+        job.push("--no-notify".to_owned());
+    }
+    job
+}
 /// History is keyed by absolute path, so `.` and its full path share it.
 fn absolute(path: &Path) -> Result<PathBuf> {
     std::path::absolute(path).with_context(|| format!("cannot resolve {}", path.display()))
@@ -428,4 +446,26 @@ fn analyze(path: &Path, rules: &RuleArgs, min_size: u64) -> Result<(ScanResult, 
     let mut suggestions = suggest(&result.root, &set, SystemTime::now());
     suggestions.retain(|s| s.size >= min_size);
     Ok((result, suggestions))
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::{Cli, Command, job_args};
+
+    #[test]
+    fn installed_watch_keeps_the_notification_choice() {
+        let cli =
+            Cli::try_parse_from(["susuharai", "watch", "/p", "--install", "--no-notify"]).unwrap();
+        let Command::Watch(args) = cli.command else {
+            panic!("parsed as another command");
+        };
+
+        let job = job_args(&args, std::path::Path::new("/p"));
+
+        assert_eq!(job[..2], ["watch", "/p"]);
+        assert!(job.contains(&"--no-notify".to_owned()), "{job:?}");
+        assert!(!job.contains(&"--install".to_owned()), "{job:?}");
+    }
 }

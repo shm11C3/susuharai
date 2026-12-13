@@ -307,3 +307,24 @@ fn mcp_answers_one_json_line_per_request() {
     assert_eq!(lines[0]["id"], 1);
     assert_eq!(lines[1]["result"]["tools"][0]["name"], "agent_context");
 }
+
+#[test]
+fn watch_still_alerts_when_the_snapshot_cannot_be_saved() {
+    let dir = fixture();
+    let blocked = tempfile::tempdir().expect("create temp dir");
+    let data = blocked.path().join("not-a-folder");
+    fs::write(&data, "").expect("block the data folder with a file");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_susuharai"))
+        .args(["watch", dir.path().to_str().unwrap()])
+        .args(["--min-free-percent", "100", "--no-notify", "--json"])
+        .env("SUSUHARAI_DATA_DIR", &data)
+        .output()
+        .expect("run susuharai watch");
+
+    let v: Value = serde_json::from_slice(&out.stdout).expect("alerts are still printed");
+    assert_eq!(v["alerts"][0]["kind"], "low-space", "{v}");
+    assert!(!out.status.success(), "the failed save is still an error");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("snapshot could not be saved"), "{err}");
+}
