@@ -153,3 +153,68 @@ fn rule_files_are_listed_before_the_builtin_rules() {
     let v = run_json(&["rules", "--rules", file.to_str().unwrap(), "--json"]);
     assert_eq!(v["rules"][0]["id"], "mine");
 }
+
+fn run_json_with_data(data: &Path, args: &[&str]) -> Value {
+    let out = Command::new(env!("CARGO_BIN_EXE_susuharai"))
+        .args(args)
+        .env("SUSUHARAI_DATA_DIR", data)
+        .output()
+        .expect("run susuharai");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).expect("stdout is JSON")
+}
+
+/// Moves a saved snapshot `days` into the past, so a second snapshot taken
+/// in the same second does not replace it.
+fn age_snapshot(file: &Path, days: u64) {
+    let mut snap: Value =
+        serde_json::from_slice(&fs::read(file).expect("read snapshot")).expect("snapshot is JSON");
+    let taken = snap["taken_at"].as_u64().expect("taken_at") - days * 86_400;
+    snap["taken_at"] = taken.into();
+    let older = file.with_file_name(format!("{taken}.json"));
+    fs::write(older, serde_json::to_vec(&snap).expect("encode")).expect("write snapshot");
+    fs::remove_file(file).expect("remove original");
+}
+
+#[test]
+fn snapshots_show_what_grew() {
+    let dir = fixture();
+    let data = tempfile::tempdir().expect("create data dir");
+    let root = dir.path().to_str().unwrap();
+    write(&dir.path().join("big/a.bin"), 2 * 1024 * 1024);
+
+    let saved = run_json_with_data(data.path(), &["snapshot", root, "--json"]);
+    assert_eq!(saved["schema"], "susuharai/snapshot-saved/v1");
+    age_snapshot(Path::new(saved["file"].as_str().unwrap()), 8);
+
+    write(&dir.path().join("big/b.bin"), 3 * 1024 * 1024);
+    run_json_with_data(data.path(), &["snapshot", root, "--json"]);
+
+    let history = run_json_with_data(data.path(), &["history", root, "--json"]);
+    assert_eq!(history["schema"], "susuharai/history/v1");
+    assert_eq!(history["snapshots"].as_array().unwrap().len(), 2);
+
+    let diff = run_json_with_data(data.path(), &["diff", root, "--since", "7", "--json"]);
+    assert_eq!(diff["schema"], "susuharai/diff/v1");
+    let first = &diff["changes"][0];
+    assert!(first["path"].as_str().unwrap().ends_with("big"), "{diff}");
+    assert_eq!(first["delta"], 3 * 1024 * 1024);
+}
+
+#[test]
+fn diff_needs_two_snapshots() {
+    let dir = fixture();
+    let data = tempfile::tempdir().expect("create data dir");
+    let out = Command::new(env!("CARGO_BIN_EXE_susuharai"))
+        .args(["diff", dir.path().to_str().unwrap()])
+        .env("SUSUHARAI_DATA_DIR", data.path())
+        .output()
+        .expect("run susuharai diff");
+    assert!(!out.status.success(), "diff without history must fail");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("susuharai snapshot"), "{err}");
+}

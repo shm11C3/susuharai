@@ -309,6 +309,18 @@ pub(crate) fn path_starts_with(path: &Path, prefix: &Path) -> bool {
     path.len() >= prefix.len() && path.iter().zip(&prefix).all(|(a, b)| eq_name(a, b))
 }
 
+/// A string that is equal for two paths exactly when [`same_path`] holds,
+/// for use as a key.
+pub(crate) fn path_key(path: &Path) -> String {
+    let parts = normal_components(path);
+    let key = parts.join("/");
+    if cfg!(any(windows, target_os = "macos")) {
+        key.to_ascii_lowercase()
+    } else {
+        key
+    }
+}
+
 fn same_path(a: &Path, b: &Path) -> bool {
     let (a, b) = (normal_components(a), normal_components(b));
     a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| eq_name(x, y))

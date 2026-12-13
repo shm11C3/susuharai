@@ -9,6 +9,9 @@ use std::time::SystemTime;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use susuharai_core::clean::{self, Method};
+use susuharai_core::history::{
+    DATA_DIR_ENV, DEFAULT_DEPTH, Snapshot, Store, baseline, data_dir, diff,
+};
 use susuharai_core::rules::{Env, Rule, RuleSet, Safety, load_rules};
 use susuharai_core::scan::{ScanResult, scan};
 use susuharai_core::suggest::{Suggestion, suggest};
@@ -17,6 +20,7 @@ use crate::output::Format;
 
 /// 1 MiB: smaller matches are not worth a line in the report.
 const DEFAULT_MIN_SIZE: u64 = 1024 * 1024;
+const SECS_PER_DAY: u64 = 86_400;
 
 /// Find what is filling your disk and what is safe to delete.
 ///
@@ -70,6 +74,33 @@ enum Command {
         /// once the trash is emptied.
         #[arg(long)]
         trash: bool,
+        #[command(flatten)]
+        output: OutputArgs,
+    },
+    /// Scan a path and save the sizes of its top folders to the history.
+    Snapshot {
+        path: PathBuf,
+        #[command(flatten)]
+        output: OutputArgs,
+    },
+    /// List the snapshots saved for a path.
+    History {
+        path: PathBuf,
+        #[command(flatten)]
+        output: OutputArgs,
+    },
+    /// Show what grew or shrank between two snapshots of a path.
+    ///
+    /// Compares the newest snapshot with the newest one taken at least
+    /// --since days before it (or the oldest, if none is that old).
+    Diff {
+        path: PathBuf,
+        /// How many days back the comparison starts.
+        #[arg(long, default_value_t = 7)]
+        since: u64,
+        /// Number of changes to show.
+        #[arg(long, default_value_t = 20)]
+        top: usize,
         #[command(flatten)]
         output: OutputArgs,
     },
@@ -158,10 +189,60 @@ fn run(command: Command, out: &mut impl Write) -> Result<()> {
             let outcomes = apply.then(|| clean::apply(&selected, method));
             output::print_clean(out, &selected, outcomes.as_deref(), method, output.format())
         }
+        Command::Snapshot { path, output } => {
+            let path = absolute(&path)?;
+            let result = scan_path(&path)?;
+            let snapshot = Snapshot::from_tree(&result.root, unix_now(), DEFAULT_DEPTH);
+            let file = store()?.save(&snapshot)?;
+            output::print_snapshot_saved(out, &snapshot, &file, output.format())
+        }
+        Command::History { path, output } => {
+            let path = absolute(&path)?;
+            let snapshots = store()?.list(&path)?;
+            output::print_history(out, &path, &snapshots, output.format())
+        }
+        Command::Diff {
+            path,
+            since,
+            top,
+            output,
+        } => {
+            let path = absolute(&path)?;
+            let snapshots = store()?.list(&path)?;
+            let (Some(newest), Some(base)) =
+                (snapshots.last(), baseline(&snapshots, since * SECS_PER_DAY))
+            else {
+                anyhow::bail!(
+                    "{} has fewer than two snapshots; take them over time with \
+                     `susuharai snapshot {}`",
+                    path.display(),
+                    path.display()
+                );
+            };
+            let changes = diff(base, newest);
+            output::print_diff(out, base, newest, &changes, top, output.format())
+        }
         Command::Rules { rules, output } => {
             output::print_rules(out, &rules.load()?, output.format())
         }
     }
+}
+
+/// History is keyed by absolute path, so `.` and its full path share it.
+fn absolute(path: &Path) -> Result<PathBuf> {
+    std::path::absolute(path).with_context(|| format!("cannot resolve {}", path.display()))
+}
+
+fn store() -> Result<Store> {
+    let dir = data_dir(&Env::from_system())
+        .with_context(|| format!("no folder for susuharai's data; set {DATA_DIR_ENV}"))?;
+    Ok(Store::new(&dir))
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 fn scan_path(path: &Path) -> Result<ScanResult> {
