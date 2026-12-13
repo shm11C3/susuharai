@@ -7,8 +7,8 @@ can delete it*, *why*, and *how*, and it is built so that an AI agent can
 read the same information and help you decide.
 
 > [!NOTE]
-> Early prototype. The core, the CLI and a first GPUI desktop app work;
-> scheduled scans, alerts and the MCP server are planned (see
+> Early prototype. The core, the CLI with history, alerts and an MCP server,
+> and a first GPUI desktop app work; expect rough edges (see
 > [Roadmap](#roadmap)).
 
 ### The name
@@ -128,20 +128,30 @@ CLI. The principles:
    and `idle_days` let an agent reason about a suggestion and explain it to
    you, instead of guessing from a path.
 3. **The agent proposes, you decide.** Deleting needs an explicit `--apply`,
-   and without it you only see a preview; `danger` is never cleaned. The
-   planned MCP server exposes read-only tools by default, and its clean tool
-   only deletes items from a plan you previewed.
-4. **Context sized for a model.** A planned `susuharai agent-context` command
-   summarizes drives, the largest folders, suggestions and growth trends in a
-   compact form that fits an agent's context window.
+   and without it you only see a preview; `danger` is never cleaned. The MCP
+   server's tools are read-only unless it runs with `--allow-clean`, and even
+   then its `clean` tool only deletes the items of a plan from `preview_clean`.
+4. **Context sized for a model.** `susuharai agent-context <path>` summarizes
+   the drive, the largest folders, suggestions and growth in a compact form
+   that fits an agent's context window (`--json` for the same as data).
 5. **Rules are shared knowledge.** When an agent finds a new kind of
    disposable data, it can write a rule; `susuharai rules` validates it, and it
    can be contributed upstream.
 
-Example: give an agent the suggestions and ask it what to do.
+### MCP server
+
+`susuharai mcp` speaks the Model Context Protocol on stdin and stdout. Its
+tools (`agent_context`, `scan`, `suggest`, `history`, `diff`, `rules`) return
+the same JSON documents as the CLI. For Claude Code:
 
 ```sh
-susuharai suggest ~ --json > report.json
+claude mcp add susuharai -- susuharai mcp
+```
+
+Without MCP, give an agent the JSON directly:
+
+```sh
+susuharai agent-context ~ --json > context.json
 ```
 
 ## Architecture
@@ -163,7 +173,7 @@ layers over the same data.
 - [x] `watch`: scheduled scans (Task Scheduler / launchd / systemd timer)
 - [x] Alerts: low free space and sudden growth, as OS notifications
 - [x] Scan history and diffs ("what grew this week")
-- [ ] `susuharai mcp`: MCP server for AI agents; `agent-context`
+- [x] `susuharai mcp`: MCP server for AI agents; `agent-context`
 - [ ] Faster scanning on NTFS (MFT), hard-link aware sizes
 - [x] More rules: Gradle, Maven, Python venvs, pip, Go, Cargo registry, Yarn,
       pnpm, JS framework caches, Xcode, Docker, Chromium and Firefox caches
