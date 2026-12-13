@@ -1,0 +1,133 @@
+# susuharai
+
+Find what is filling your disk, and what is safe to delete — with the reason.
+
+Most disk analyzers show *what is big*. susuharai also tells you *whether you
+can delete it*, *why*, and *how*, and it is built so that an AI agent can
+read the same information and help you decide.
+
+> Status: early prototype. The core, the CLI and a first GPUI desktop app
+> work; scheduled scans, alerts and the MCP server are planned (see Roadmap).
+
+### The name
+
+*Susuharai* (煤払い) is the Japanese year-end ritual of sweeping the soot and
+dust that gathered over the year from ceilings and household shrines, so the
+new year starts clean. It is less a chore than a calm habit of noticing what
+has piled up and letting it go — which is what this tool tries to make easy
+for your disk.
+
+## Quick start
+
+```sh
+cargo build --release
+susuharai scan ~/Develop            # largest entries
+susuharai suggest ~/Develop         # what can go, with safety levels
+susuharai clean ~/Develop           # preview only
+susuharai clean ~/Develop --apply   # move "safe" items to the trash
+```
+
+### Desktop app
+
+```sh
+cargo run -p susuharai-gui --release -- ~/Develop   # default: your home directory
+```
+
+A treemap of the folder, two levels deep. Suggested items are green
+(`safe`) or amber (`review`), and every folder shows how much of it can be
+deleted, as a label and a green bar along its bottom edge. Click a folder to
+zoom in, use the breadcrumbs or **Up** to go back, and click a suggestion in
+the side panel to jump to it.
+
+The workspace pins Rust 1.100.1 in `rust-toolchain.toml`; GPUI 0.3 does not
+build on older compilers.
+
+### Suggestions
+
+Every suggestion carries:
+
+| field | meaning |
+|---|---|
+| `safety` | `safe` (regenerated automatically), `review` (probably unneeded, you decide), `danger` (shown, never cleaned) |
+| `regenerable` | whether a tool recreates it (a build, `npm install`, …) |
+| `idle_days` | days since anything inside was modified — `0` means you are using it |
+| `reason` / `how_to_clean` | plain-language explanation and the recommended way to clean |
+
+`clean` never deletes without `--apply`, moves items to the trash unless
+`--permanent` is given, cleans only `safe` items unless `--include-review` is
+given, and never cleans `danger` items.
+
+## Rules
+
+Knowledge about what is safe to delete lives in TOML rules, not in code, so
+anyone can add one. The built-in set is in
+[`crates/core/rules/builtin.toml`](crates/core/rules/builtin.toml); pass your
+own with `--rules my-rules.toml` (your rules take precedence).
+
+```toml
+[[rule]]
+id = "rust-target-profile"
+name = "Rust build output"
+category = "build-artifact"
+safety = "safe"
+regenerable = true
+reason = "Compiled output of a Cargo project. The next build recreates it."
+[rule.match]
+suffix = ["target/debug", "target/release"]
+markers = ["../../Cargo.toml"]   # only inside real Cargo projects
+```
+
+## Designed for AI agents
+
+susuharai treats an AI agent as a first-class user, next to the GUI and the
+CLI. The principles:
+
+1. **Everything is data.** Every command accepts `--json`. Each JSON document
+   has a `schema` field (`susuharai/suggest/v1`, …) and changes only with a new
+   version, so agents and scripts can rely on it.
+2. **Explanations travel with the data.** `reason`, `safety`, `regenerable`
+   and `idle_days` let an agent reason about a suggestion and explain it to
+   you, instead of guessing from a path.
+3. **The agent proposes, you decide.** Deleting needs an explicit `--apply`;
+   the default is the trash; `danger` is never cleaned. The planned MCP server
+   exposes read-only tools by default, and its clean tool only deletes items
+   from a plan you previewed.
+4. **Context sized for a model.** A planned `susuharai agent-context` command
+   summarizes drives, the largest folders, suggestions and growth trends in a
+   compact form that fits an agent's context window.
+5. **Rules are shared knowledge.** When an agent finds a new kind of
+   disposable data, it can write a rule; `susuharai rules` validates it, and it
+   can be contributed upstream.
+
+Example: give an agent the suggestions and ask it what to do.
+
+```sh
+susuharai suggest ~ --json > report.json
+```
+
+## Architecture
+
+```
+crates/
+  core/   scanner, rule engine, suggestions, cleanup, treemap layout (no UI)
+  cli/    `susuharai` command (clap)
+  gui/    desktop app (GPUI): treemap + suggestion panel
+```
+
+The core is UI-independent: the GUI, the CLI and the MCP server are thin
+layers over the same data.
+
+## Roadmap
+
+- [x] GPUI desktop app: treemap and explained suggestion list (prototype)
+- [ ] Clean from the desktop app (preview, then move to trash)
+- [ ] `watch`: scheduled scans (Task Scheduler / launchd / systemd timer)
+- [ ] Alerts: low free space and sudden growth, as OS notifications
+- [ ] Scan history and diffs ("what grew this week")
+- [ ] `susuharai mcp`: MCP server for AI agents; `agent-context`
+- [ ] Faster scanning on NTFS (MFT), hard-link aware sizes
+- [ ] More rules: Docker, WSL, Gradle, pip, Go module cache, Xcode, browser caches
+
+## License
+
+MIT OR Apache-2.0

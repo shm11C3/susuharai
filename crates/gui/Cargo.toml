@@ -1,0 +1,19 @@
+[package]
+name = "susuharai-gui"
+description = "susuharai desktop app (GPUI)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "susuharai-gui"
+path = "src/main.rs"
+
+[dependencies]
+susuharai-core.workspace = true
+gpui = "0.3"
+gpui_platform = "0.3"
+
+[lints]
+workspace = true

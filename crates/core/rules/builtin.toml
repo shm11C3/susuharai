@@ -1,0 +1,96 @@
+# Built-in cleanup rules.
+#
+# Each rule says what a path is, how safe it is to delete and why. A rule
+# matches by exactly one of:
+#   paths     - absolute locations. "~" is the home directory and ${VAR} an
+#               environment variable. A rule whose variables are not set is
+#               ignored on that machine.
+#   suffix    - directories whose path ends with these components ("target/debug").
+#               With markers, one of the listed paths (relative to the match)
+#               must exist, so only real project folders match.
+#   extension - files with one of these extensions.
+# min_size (bytes) skips small matches.
+#
+# safety: "safe"   - regenerated automatically, deleting only costs time
+#         "review" - probably unneeded, but only the user can tell
+#         "danger" - shown for information, never cleaned automatically
+
+[[rule]]
+id = "rust-target-profile"
+name = "Rust build output"
+category = "build-artifact"
+safety = "safe"
+regenerable = true
+reason = "Compiled output of a Cargo project. The next build recreates it."
+how_to_clean = "Delete target/debug or target/release. Keep the rest of target/, which can hold other tools' worktrees."
+[rule.match]
+suffix = ["target/debug", "target/release"]
+markers = ["../../Cargo.toml"]
+
+[[rule]]
+id = "node-modules"
+name = "Node.js dependencies"
+category = "build-artifact"
+safety = "safe"
+regenerable = true
+reason = "Packages installed for a JavaScript project. `npm install` (or pnpm / yarn) restores them."
+how_to_clean = "Delete the folder, then run the project's install command when you work on it again."
+[rule.match]
+suffix = ["node_modules"]
+markers = ["../package.json"]
+
+[[rule]]
+id = "cargo-build-dir"
+name = "Shared Cargo build directory"
+category = "build-artifact"
+safety = "safe"
+regenerable = true
+reason = "Cargo build-dir shared between workspaces. Builds recreate what they need."
+how_to_clean = "Delete subfolders that have not been used for a while."
+[rule.match]
+paths = ["~/.cargo/build"]
+
+[[rule]]
+id = "npm-cache"
+name = "npm cache"
+category = "package-cache"
+safety = "safe"
+regenerable = true
+reason = "Downloaded package tarballs. npm downloads them again when needed."
+how_to_clean = "npm cache clean --force"
+[rule.match]
+paths = ["${LOCALAPPDATA}/npm-cache", "~/.npm/_cacache"]
+
+[[rule]]
+id = "nuget-cache"
+name = "NuGet package cache"
+category = "package-cache"
+safety = "safe"
+regenerable = true
+reason = "Downloaded .NET packages. Restore downloads them again."
+how_to_clean = "dotnet nuget locals all --clear"
+[rule.match]
+paths = ["~/.nuget/packages"]
+
+[[rule]]
+id = "temp-dir"
+name = "Temporary files"
+category = "temp"
+safety = "review"
+regenerable = false
+reason = "Files programs left behind. Most are stale, but running programs may still use recent ones."
+how_to_clean = "Delete entries older than a few days; skip anything in use."
+[rule.match]
+paths = ["${TEMP}"]
+
+[[rule]]
+id = "virtual-disk"
+name = "Virtual disk image"
+category = "virtual-disk"
+safety = "review"
+regenerable = false
+reason = "Disk image of a VM or WSL distribution. It grows but does not shrink by itself when files inside are deleted."
+how_to_clean = "Free space inside the VM first, then compact the image (for WSL: wsl --manage <distro> --set-sparse true, then fstrim). Never delete it unless the VM is no longer needed."
+[rule.match]
+extension = ["vhdx", "vhd", "vmdk", "qcow2"]
+min_size = 10_737_418_240

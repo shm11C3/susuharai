@@ -1,0 +1,5 @@
+[toolchain]
+# GPUI 0.3 needs a newer compiler than older stables (trim_prefix_suffix).
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"
