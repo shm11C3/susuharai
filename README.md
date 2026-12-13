@@ -174,7 +174,8 @@ layers over the same data.
 - [x] Alerts: low free space and sudden growth, as OS notifications
 - [x] Scan history and diffs ("what grew this week")
 - [x] `susuharai mcp`: MCP server for AI agents; `agent-context`
-- [ ] Faster scanning on NTFS (MFT), hard-link aware sizes
+- [x] Hard-link aware sizes (pnpm stores and package caches are counted once)
+- [ ] Faster scanning on NTFS by reading the MFT (needs administrator rights)
 - [x] More rules: Gradle, Maven, Python venvs, pip, Go, Cargo registry, Yarn,
       pnpm, JS framework caches, Xcode, Docker, Chromium and Firefox caches
       (WSL disks are covered by the virtual-disk rule)

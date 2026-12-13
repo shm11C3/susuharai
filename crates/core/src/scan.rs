@@ -1,5 +1,11 @@
 //! Parallel directory scanner that builds a size tree.
+//!
+//! A file with several hard links (common in pnpm stores and package
+//! caches) is counted once: its size goes to the first link the scan meets
+//! in tree order, and the other links count 0 bytes. On Windows only files
+//! of 64 KiB or more are checked, which keeps the scan as fast as before.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -30,27 +36,56 @@ pub struct ScanResult {
     pub errors: Vec<PathBuf>,
 }
 
+/// Identifies a file across its hard links: (device or volume, file number).
+type FileId = (u64, u64);
+
+/// What a directory walk gathers besides the tree.
+#[derive(Default)]
+struct Found {
+    errors: Vec<PathBuf>,
+    /// Files with more than one hard link.
+    links: Vec<(PathBuf, FileId)>,
+}
+
+impl Found {
+    fn extend(&mut self, other: Self) {
+        self.errors.extend(other.errors);
+        self.links.extend(other.links);
+    }
+}
+
 /// Scans `root` recursively, walking subdirectories in parallel.
 ///
 /// Symbolic links and Windows junctions are not followed, so a link cannot
-/// make the scan loop or count the same data twice. Entries that cannot be
-/// read are skipped and listed in [`ScanResult::errors`].
+/// make the scan loop or count the same data twice. Hard-linked files are
+/// counted once. Entries that cannot be read are skipped and listed in
+/// [`ScanResult::errors`].
 ///
 /// # Errors
 ///
-/// Returns the I/O error when `root` itself cannot be read.
+/// Returns an error only if `root` itself cannot be read.
 pub fn scan(root: &Path) -> std::io::Result<ScanResult> {
     let meta = std::fs::symlink_metadata(root)?;
-    let mut errors = Vec::new();
-    let node = if meta.is_dir() {
-        scan_dir(root.to_path_buf(), meta.modified().ok(), &mut errors)
+    let mut found = Found::default();
+    let mut node = if meta.is_dir() {
+        scan_dir(root.to_path_buf(), meta.modified().ok(), &mut found)
     } else {
-        leaf(root.to_path_buf(), &meta)
+        leaf(root.to_path_buf(), &meta, &mut found)
     };
-    Ok(ScanResult { root: node, errors })
+    if !found.links.is_empty() {
+        let ids: HashMap<PathBuf, FileId> = found.links.into_iter().collect();
+        count_links_once(&mut node, &ids, &mut HashSet::new());
+    }
+    Ok(ScanResult {
+        root: node,
+        errors: found.errors,
+    })
 }
 
-fn leaf(path: PathBuf, meta: &std::fs::Metadata) -> Node {
+fn leaf(path: PathBuf, meta: &std::fs::Metadata, found: &mut Found) -> Node {
+    if let Some(id) = hard_link_id(&path, meta) {
+        found.links.push((path.clone(), id));
+    }
     Node {
         path,
         is_dir: false,
@@ -61,7 +96,68 @@ fn leaf(path: PathBuf, meta: &std::fs::Metadata) -> Node {
     }
 }
 
-fn scan_dir(path: PathBuf, modified: Option<SystemTime>, errors: &mut Vec<PathBuf>) -> Node {
+/// The file's id if it has more than one hard link.
+#[cfg(unix)]
+fn hard_link_id(_path: &Path, meta: &std::fs::Metadata) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    (meta.nlink() > 1).then(|| (meta.dev(), meta.ino()))
+}
+
+/// Files smaller than this are not checked for hard links on Windows:
+/// opening every file would make a scan several times slower, and small
+/// files hold little of the space that hard links share.
+#[cfg(windows)]
+const MIN_LINK_CHECK: u64 = 64 * 1024;
+
+/// The file's id if it has more than one hard link. Windows reports the
+/// link count only through an open handle, so this opens the file without
+/// asking for read access, which works even for files in use.
+#[cfg(windows)]
+fn hard_link_id(path: &Path, meta: &std::fs::Metadata) -> Option<FileId> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const SHARE_ALL: u32 = 0x7;
+    if meta.len() < MIN_LINK_CHECK {
+        return None;
+    }
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .share_mode(SHARE_ALL)
+        .open(path)
+        .ok()?;
+    let info = winapi_util::file::information(&file).ok()?;
+    (info.number_of_links() > 1).then(|| (info.volume_serial_number(), info.file_index()))
+}
+
+#[cfg(not(any(unix, windows)))]
+const fn hard_link_id(_path: &Path, _meta: &std::fs::Metadata) -> Option<FileId> {
+    None
+}
+
+/// Zeroes every link of a file after the first in tree order, then fixes
+/// the directory sizes and order above them. Returns the node's new size.
+fn count_links_once(
+    node: &mut Node,
+    ids: &HashMap<PathBuf, FileId>,
+    seen: &mut HashSet<FileId>,
+) -> u64 {
+    if !node.is_dir {
+        if let Some(id) = ids.get(&node.path)
+            && !seen.insert(*id)
+        {
+            node.size = 0;
+        }
+        return node.size;
+    }
+    node.size = node
+        .children
+        .iter_mut()
+        .map(|c| count_links_once(c, ids, seen))
+        .sum();
+    node.children.sort_by_key(|c| std::cmp::Reverse(c.size));
+    node.size
+}
+
+fn scan_dir(path: PathBuf, modified: Option<SystemTime>, found: &mut Found) -> Node {
     use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
     let mut files = Vec::new();
@@ -70,33 +166,33 @@ fn scan_dir(path: PathBuf, modified: Option<SystemTime>, errors: &mut Vec<PathBu
         Ok(entries) => {
             for entry in entries {
                 let Ok(entry) = entry else {
-                    errors.push(path.clone());
+                    found.errors.push(path.clone());
                     continue;
                 };
                 let child = entry.path();
                 match entry.metadata() {
                     Ok(m) if m.file_type().is_symlink() => {}
                     Ok(m) if m.is_dir() => dirs.push((child, m.modified().ok())),
-                    Ok(m) => files.push(leaf(child, &m)),
-                    Err(_) => errors.push(child),
+                    Ok(m) => files.push(leaf(child, &m, found)),
+                    Err(_) => found.errors.push(child),
                 }
             }
         }
-        Err(_) => errors.push(path.clone()),
+        Err(_) => found.errors.push(path.clone()),
     }
 
-    let sub: Vec<(Node, Vec<PathBuf>)> = dirs
+    let sub: Vec<(Node, Found)> = dirs
         .into_par_iter()
         .map(|(p, m)| {
-            let mut errs = Vec::new();
-            (scan_dir(p, m, &mut errs), errs)
+            let mut sub_found = Found::default();
+            (scan_dir(p, m, &mut sub_found), sub_found)
         })
         .collect();
 
     let mut children = files;
-    for (node, errs) in sub {
+    for (node, sub_found) in sub {
         children.push(node);
-        errors.extend(errs);
+        found.extend(sub_found);
     }
     children.sort_by_key(|c| std::cmp::Reverse(c.size));
 
@@ -176,6 +272,22 @@ mod tests {
             scan(&dir.path().join("nope")).is_err(),
             "scanning a missing path must fail"
         );
+    }
+
+    #[test]
+    fn hard_linked_files_are_counted_once() {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir.path().join("a/data.bin"), 100_000);
+        fs::create_dir_all(dir.path().join("b")).unwrap();
+        fs::hard_link(dir.path().join("a/data.bin"), dir.path().join("b/data.bin")).unwrap();
+        write(&dir.path().join("b/own.bin"), 10);
+
+        let result = scan(dir.path()).unwrap();
+
+        assert_eq!(result.root.size, 100_010, "the shared file counts once");
+        let sizes: Vec<u64> = result.root.children.iter().map(|c| c.size).collect();
+        assert_eq!(sizes.iter().sum::<u64>(), 100_010, "{sizes:?}");
+        assert_eq!(result.root.file_count, 3, "every link is still a file");
     }
 
     #[test]
