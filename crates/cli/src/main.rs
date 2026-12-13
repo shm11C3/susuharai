@@ -15,15 +15,15 @@ use susuharai_core::suggest::{Suggestion, suggest};
 
 use crate::output::Format;
 
+/// 1 MiB: smaller matches are not worth a line in the report.
+const DEFAULT_MIN_SIZE: u64 = 1024 * 1024;
+
 /// Find what is filling your disk and what is safe to delete.
 ///
 /// Every command accepts --json. The JSON output carries a `schema` field and
 /// is meant to be read by scripts and AI agents.
-/// 1 MiB: smaller matches are not worth a line in the report.
-const DEFAULT_MIN_SIZE: u64 = 1024 * 1024;
-
 #[derive(Parser)]
-#[command(version, about)]
+#[command(version)]
 struct Cli {
     #[command(subcommand)]
     command: Command,

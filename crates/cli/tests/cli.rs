@@ -92,6 +92,17 @@ fn clean_is_a_dry_run_unless_apply_is_given() {
 }
 
 #[test]
+fn help_explains_the_json_output() {
+    let out = Command::new(env!("CARGO_BIN_EXE_susuharai"))
+        .arg("--help")
+        .output()
+        .expect("run susuharai --help");
+    let help = String::from_utf8_lossy(&out.stdout);
+
+    assert!(help.contains("Every command accepts --json"), "{help}");
+}
+
+#[test]
 fn rules_json_lists_builtin_rules() {
     let v = run_json(&["rules", "--json"]);
     let rules = v["rules"].as_array().unwrap();
