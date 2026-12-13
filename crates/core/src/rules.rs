@@ -523,6 +523,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn maven_repository_needs_review_for_locally_installed_artifacts() {
+        let rule = builtin_rules()
+            .into_iter()
+            .find(|r| r.id == "maven-repository")
+            .unwrap();
+        assert_eq!(rule.safety, Safety::Review);
+    }
+
+    #[test]
+    fn browser_caches_kept_apart_from_the_profile_are_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env {
+            home: Some(dir.path().to_path_buf()),
+            vars: HashMap::new(),
+        };
+        let set = RuleSet::new(builtin_rules(), &env);
+        for cache in [".cache/google-chrome", "Library/Caches/Google/Chrome"] {
+            let hit = set.match_node(&dir_node(dir.path().join(cache), 1));
+            assert_eq!(
+                hit.map(|r| r.id.as_str()),
+                Some("browser-cache-dir"),
+                "{cache}"
+            );
+        }
+    }
+
     /// Creates `files` under a temp dir and returns the id of the rule that
     /// matches `dir`, or an empty string.
     fn match_in_tree(files: &[&str], dir: &str) -> String {
