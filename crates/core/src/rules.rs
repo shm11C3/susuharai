@@ -153,10 +153,16 @@ impl Env {
     }
 
     /// Expands `~` and `${VAR}`. Returns `None` when a value is missing.
+    ///
+    /// `~` is the home directory only as a whole first component (`~` or
+    /// `~/...`); `~other/...` is left as written.
     pub fn expand(&self, pattern: &str) -> Option<PathBuf> {
         let mut out = String::new();
         let mut rest = pattern;
-        if let Some(tail) = rest.strip_prefix('~') {
+        if let Some(tail) = rest
+            .strip_prefix('~')
+            .filter(|t| t.is_empty() || t.starts_with(['/', '\\']))
+        {
             out.push_str(self.home.as_ref()?.to_str()?);
             rest = tail;
         }
@@ -324,6 +330,17 @@ mod tests {
             Some(PathBuf::from("/var/cache/x"))
         );
         assert_eq!(env.expand("${MISSING}/x"), None);
+    }
+
+    #[test]
+    fn tilde_expands_only_as_a_whole_path_component() {
+        let env = Env {
+            home: Some(PathBuf::from("/home/me")),
+            vars: HashMap::new(),
+        };
+        assert_eq!(env.expand("~"), Some(PathBuf::from("/home/me")));
+        assert_eq!(env.expand(r"~\x"), Some(PathBuf::from(r"/home/me\x")));
+        assert_eq!(env.expand("~other/x"), Some(PathBuf::from("~other/x")));
     }
 
     #[test]
