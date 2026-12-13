@@ -135,10 +135,10 @@ paths = ["~/.gradle/caches"]
 id = "maven-repository"
 name = "Maven local repository"
 category = "package-cache"
-safety = "safe"
+safety = "review"
 regenerable = true
-reason = "Artifacts downloaded by Maven. Builds download them again."
-how_to_clean = "Delete the folder, or remove old versions with `mvn dependency:purge-local-repository`."
+reason = "Artifacts downloaded by Maven, plus any you installed yourself with `mvn install`. Downloaded ones come back on the next build; locally installed ones may exist nowhere else."
+how_to_clean = "Check for artifacts you installed yourself first. Remove old versions with `mvn dependency:purge-local-repository`, or delete the folder if every artifact can be downloaded again."
 [rule.match]
 paths = ["~/.m2/repository"]
 
@@ -241,6 +241,26 @@ how_to_clean = "Close the browser or app, then delete the folder, or clear the c
 [rule.match]
 suffix = ["Cache/Cache_Data", "Code Cache"]
 markers = ["../Preferences", "../../Preferences"]
+
+[[rule]]
+id = "browser-cache-dir"
+name = "Browser cache (Linux and macOS)"
+category = "temp"
+safety = "safe"
+regenerable = true
+reason = "Web content cached by a browser. On Linux and macOS it lives apart from the profile, so deleting it keeps bookmarks, logins and settings. The browser downloads it again."
+how_to_clean = "Close the browser, then delete the folder, or clear the cache in its settings."
+[rule.match]
+paths = [
+  "~/.cache/google-chrome",
+  "~/.cache/chromium",
+  "~/.cache/microsoft-edge",
+  "~/.cache/BraveSoftware",
+  "~/Library/Caches/Google/Chrome",
+  "~/Library/Caches/Chromium",
+  "~/Library/Caches/Microsoft Edge",
+  "~/Library/Caches/BraveSoftware",
+]
 
 [[rule]]
 id = "firefox-cache"

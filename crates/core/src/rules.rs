@@ -279,14 +279,21 @@ fn matches(rule: &Rule, paths: &[PathBuf], node: &Node) -> bool {
         })
 }
 
+/// The names along `path`, with `.` dropped and `..` removing the name
+/// before it, so `a/../b` and `b` give the same list.
 fn normal_components(path: &Path) -> Vec<String> {
-    path.components()
-        .filter_map(|c| match c {
-            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
-            Component::Prefix(p) => Some(p.as_os_str().to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect()
+    let mut parts = Vec::new();
+    for c in path.components() {
+        match c {
+            Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
+            Component::Prefix(p) => parts.push(p.as_os_str().to_string_lossy().into_owned()),
+            Component::ParentDir => {
+                parts.pop();
+            }
+            Component::RootDir | Component::CurDir => {}
+        }
+    }
+    parts
 }
 
 fn ends_with(path: &Path, suffix: &str) -> bool {
@@ -449,6 +456,22 @@ mod tests {
     }
 
     #[test]
+    fn path_keys_resolve_parent_components() {
+        assert_eq!(
+            path_key(Path::new("/tmp/a/../b")),
+            path_key(Path::new("/tmp/b"))
+        );
+        assert_ne!(
+            path_key(Path::new("/tmp/a/../b")),
+            path_key(Path::new("/tmp/a/b"))
+        );
+        assert_eq!(
+            path_key(Path::new("/tmp/./b")),
+            path_key(Path::new("/tmp/b"))
+        );
+    }
+
+    #[test]
     fn tilde_expands_only_as_a_whole_path_component() {
         let env = Env {
             home: Some(PathBuf::from("/home/me")),
@@ -532,6 +555,33 @@ mod tests {
             "docker-engine-data",
         ] {
             assert!(ids.iter().any(|i| i == id), "missing rule {id}");
+        }
+    }
+
+    #[test]
+    fn maven_repository_needs_review_for_locally_installed_artifacts() {
+        let rule = builtin_rules()
+            .into_iter()
+            .find(|r| r.id == "maven-repository")
+            .unwrap();
+        assert_eq!(rule.safety, Safety::Review);
+    }
+
+    #[test]
+    fn browser_caches_kept_apart_from_the_profile_are_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env {
+            home: Some(dir.path().to_path_buf()),
+            vars: HashMap::new(),
+        };
+        let set = RuleSet::new(builtin_rules(), &env);
+        for cache in [".cache/google-chrome", "Library/Caches/Google/Chrome"] {
+            let hit = set.match_node(&dir_node(dir.path().join(cache), 1));
+            assert_eq!(
+                hit.map(|r| r.id.as_str()),
+                Some("browser-cache-dir"),
+                "{cache}"
+            );
         }
     }
 

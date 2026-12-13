@@ -267,7 +267,7 @@ fn run(command: Command, out: &mut impl Write) -> Result<()> {
         Command::Snapshot { path, output } => {
             let path = absolute(&path)?;
             let result = scan_path(&path)?;
-            let snapshot = Snapshot::from_tree(&result.root, unix_now(), DEFAULT_DEPTH);
+            let snapshot = Snapshot::from_scan(&result, unix_now(), DEFAULT_DEPTH);
             let file = store()?.save(&snapshot)?;
             output::print_snapshot_saved(out, &snapshot, &file, output.format())
         }
