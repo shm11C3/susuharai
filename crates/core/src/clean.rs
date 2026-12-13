@@ -38,6 +38,71 @@ pub fn select(suggestions: &[Suggestion], max_safety: Safety) -> Vec<&Suggestion
     suggestions.iter().filter(|s| s.safety <= limit).collect()
 }
 
+/// The items a user has chosen to delete, out of a list of suggestions.
+///
+/// `Danger` suggestions are left out, so they can never be selected. The
+/// selection keeps the order of the suggestions (largest first).
+#[derive(Debug, Clone, Default)]
+pub struct Plan {
+    entries: Vec<PlanEntry>,
+}
+
+#[derive(Debug, Clone)]
+struct PlanEntry {
+    item: Suggestion,
+    selected: bool,
+}
+
+impl Plan {
+    /// A plan over `suggestions` with every item up to `preselect` already
+    /// selected.
+    pub fn new(suggestions: &[Suggestion], preselect: Safety) -> Self {
+        let entries = suggestions
+            .iter()
+            .filter(|s| s.safety < Safety::Danger)
+            .map(|s| PlanEntry {
+                item: s.clone(),
+                selected: s.safety <= preselect,
+            })
+            .collect();
+        Self { entries }
+    }
+
+    /// Selects or deselects the item at `path` and returns whether it is now
+    /// selected. Paths that are not selectable stay unselected.
+    pub fn toggle(&mut self, path: &Path) -> bool {
+        self.entries
+            .iter_mut()
+            .find(|e| e.item.path == path)
+            .is_some_and(|e| {
+                e.selected = !e.selected;
+                e.selected
+            })
+    }
+
+    /// Whether the item at `path` is selected.
+    pub fn is_selected(&self, path: &Path) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.selected && e.item.path == path)
+    }
+
+    /// The selected items, largest first.
+    pub fn selected(&self) -> impl Iterator<Item = &Suggestion> {
+        self.entries.iter().filter(|e| e.selected).map(|e| &e.item)
+    }
+
+    /// Number of selected items.
+    pub fn selected_count(&self) -> usize {
+        self.selected().count()
+    }
+
+    /// Bytes freed by deleting every selected item.
+    pub fn selected_size(&self) -> u64 {
+        self.selected().map(|s| s.size).sum()
+    }
+}
+
 /// Deletes every item with `method` and reports each result. A failure
 /// does not stop the remaining items.
 pub fn apply(items: &[&Suggestion], method: Method) -> Vec<Outcome> {
@@ -99,6 +164,52 @@ mod tests {
         assert_eq!(names(select(&all, Safety::Safe)), [PathBuf::from("a")]);
         assert_eq!(
             names(select(&all, Safety::Danger)),
+            [PathBuf::from("a"), PathBuf::from("b")]
+        );
+    }
+
+    fn candidates() -> [Suggestion; 3] {
+        [
+            suggestion("a".into(), Safety::Safe),
+            suggestion("b".into(), Safety::Review),
+            suggestion("c".into(), Safety::Danger),
+        ]
+    }
+
+    fn selected_paths(plan: &Plan) -> Vec<PathBuf> {
+        plan.selected().map(|s| s.path.clone()).collect()
+    }
+
+    #[test]
+    fn plan_preselects_up_to_the_given_safety() {
+        let plan = Plan::new(&candidates(), Safety::Safe);
+
+        assert_eq!(selected_paths(&plan), [PathBuf::from("a")]);
+        assert_eq!(plan.selected_size(), 10);
+        assert_eq!(plan.selected_count(), 1);
+    }
+
+    #[test]
+    fn plan_toggles_review_items_but_never_danger() {
+        let mut plan = Plan::new(&candidates(), Safety::Safe);
+
+        assert!(plan.toggle(Path::new("b")), "review items can be added");
+        assert!(plan.is_selected(Path::new("b")), "b is now selected");
+        assert!(!plan.toggle(Path::new("a")), "a second toggle removes");
+        assert!(!plan.toggle(Path::new("c")), "danger items cannot be added");
+        assert!(!plan.toggle(Path::new("zzz")), "unknown paths are ignored");
+
+        assert_eq!(selected_paths(&plan), [PathBuf::from("b")]);
+    }
+
+    #[test]
+    fn plan_keeps_the_order_of_the_suggestions() {
+        let mut plan = Plan::new(&candidates(), Safety::Danger);
+        plan.toggle(Path::new("a"));
+        plan.toggle(Path::new("a"));
+
+        assert_eq!(
+            selected_paths(&plan),
             [PathBuf::from("a"), PathBuf::from("b")]
         );
     }
