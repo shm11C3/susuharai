@@ -260,6 +260,13 @@ fn ends_with(path: &Path, suffix: &str) -> bool {
             .all(|(a, b)| eq_name(a, b))
 }
 
+/// Whether `path` is `prefix` or lies below it, comparing names the way the
+/// platform's file system does.
+pub(crate) fn path_starts_with(path: &Path, prefix: &Path) -> bool {
+    let (path, prefix) = (normal_components(path), normal_components(prefix));
+    path.len() >= prefix.len() && path.iter().zip(&prefix).all(|(a, b)| eq_name(a, b))
+}
+
 fn same_path(a: &Path, b: &Path) -> bool {
     let (a, b) = (normal_components(a), normal_components(b));
     a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| eq_name(x, y))
