@@ -243,3 +243,24 @@ fn watch_saves_a_snapshot_and_reports_low_space() {
     let history = run_json_with_data(data.path(), &["history", root, "--json"]);
     assert_eq!(history["snapshots"].as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn watch_still_alerts_when_the_snapshot_cannot_be_saved() {
+    let dir = fixture();
+    let blocked = tempfile::tempdir().expect("create temp dir");
+    let data = blocked.path().join("not-a-folder");
+    fs::write(&data, "").expect("block the data folder with a file");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_susuharai"))
+        .args(["watch", dir.path().to_str().unwrap()])
+        .args(["--min-free-percent", "100", "--no-notify", "--json"])
+        .env("SUSUHARAI_DATA_DIR", &data)
+        .output()
+        .expect("run susuharai watch");
+
+    let v: Value = serde_json::from_slice(&out.stdout).expect("alerts are still printed");
+    assert_eq!(v["alerts"][0]["kind"], "low-space", "{v}");
+    assert!(!out.status.success(), "the failed save is still an error");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("snapshot could not be saved"), "{err}");
+}

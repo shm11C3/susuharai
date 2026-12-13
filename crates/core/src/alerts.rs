@@ -134,6 +134,7 @@ mod tests {
             taken_at,
             total,
             entries: Vec::new(),
+            unreadable: 0,
         }
     }
 
