@@ -40,6 +40,14 @@ deleted, as a label and a green bar along its bottom edge. Click a folder to
 zoom in, use the breadcrumbs or **Up** to go back, and click a suggestion in
 the side panel to jump to it.
 
+To clean, tick the suggestions you want gone (`safe` ones start ticked;
+`danger` ones cannot be ticked) and press **Move … to trash**. A dialog lists
+exactly what will be moved before anything happens, and the app rescans when
+you close the result.
+
+Set `SUSUHARAI_DISPLAY=secondary` (or a display index such as `1`) to open
+the window on another display without taking focus.
+
 The workspace pins Rust 1.100.1 in `rust-toolchain.toml`; GPUI 0.3 does not
 build on older compilers.
 
@@ -121,7 +129,7 @@ layers over the same data.
 ## Roadmap
 
 - [x] GPUI desktop app: treemap and explained suggestion list (prototype)
-- [ ] Clean from the desktop app (preview, then move to trash)
+- [x] Clean from the desktop app (preview, then move to trash)
 - [ ] `watch`: scheduled scans (Task Scheduler / launchd / systemd timer)
 - [ ] Alerts: low free space and sudden growth, as OS notifications
 - [ ] Scan history and diffs ("what grew this week")

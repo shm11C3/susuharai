@@ -5,8 +5,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{
-    AnyElement, Context, Hsla, Pixels, Rgba, SharedString, Window, div, prelude::*, px, rgb,
+    AnyElement, Context, Hsla, Pixels, Rgba, SharedString, Window, div, prelude::*, px, rgb, rgba,
 };
+use susuharai_core::clean::{self, Method, Outcome, Plan};
 use susuharai_core::format::{human_size, ratio};
 use susuharai_core::rules::{Env, RuleSet, Safety, builtin_rules};
 use susuharai_core::scan::{Node, scan};
@@ -28,6 +29,14 @@ const STRIP_H: f32 = 3.0;
 const MIN_SUGGESTION: u64 = 1 << 20;
 /// How often the "Scanning…" timer refreshes.
 const TICK: Duration = Duration::from_millis(500);
+/// Width of the confirmation dialog.
+const DIALOG_W: f32 = 560.0;
+/// Height of the item list inside the confirmation dialog.
+const DIALOG_LIST_H: f32 = 240.0;
+/// Side of the selection check box in the suggestion list.
+const CHECK_SIZE: f32 = 14.0;
+/// Opacity of a button that does nothing in the current state.
+const DISABLED_OPACITY: f32 = 0.5;
 
 #[expect(
     clippy::unreadable_literal,
@@ -47,14 +56,29 @@ mod color {
     pub(super) const SAFE_CELL: [u32; 2] = [0x23704a, 0x2f8c5c];
     pub(super) const REVIEW_CELL: [u32; 2] = [0x8a6416, 0xa3781c];
     pub(super) const DANGER_CELL: [u32; 2] = [0x8a2f28, 0xa53a31];
+    /// Dims the window behind a dialog (RGBA).
+    pub(super) const SCRIM: u32 = 0x000000b0;
 }
 
 struct Analysis {
     root: Arc<Node>,
     suggestions: Vec<Suggestion>,
     marks: Marks,
+    /// What the user has chosen to delete.
+    plan: Plan,
     unreadable: usize,
     elapsed: Duration,
+}
+
+/// The cleanup dialog drawn over the window.
+enum Dialog {
+    Closed,
+    /// Lists the selected items and asks before moving them.
+    Confirm,
+    /// The items are being moved to the trash.
+    Running,
+    /// What happened to each item.
+    Done(Vec<Outcome>),
 }
 
 enum State {
@@ -94,6 +118,7 @@ pub(crate) struct SusuharaiApp {
     root_path: PathBuf,
     state: State,
     scans: Scans,
+    dialog: Dialog,
     /// Child indices from the scan root to the node shown in the treemap.
     focus: Vec<usize>,
     hover: Option<Hover>,
@@ -105,6 +130,7 @@ impl SusuharaiApp {
             root_path,
             state: State::Scanning(Instant::now()),
             scans: Scans::default(),
+            dialog: Dialog::Closed,
             focus: Vec::new(),
             hover: None,
         };
@@ -116,6 +142,7 @@ impl SusuharaiApp {
         let started = Instant::now();
         let id = self.scans.start();
         self.state = State::Scanning(started);
+        self.dialog = Dialog::Closed;
         self.focus.clear();
         self.hover = None;
 
@@ -162,6 +189,58 @@ impl SusuharaiApp {
         self.hover = None;
         cx.notify();
     }
+
+    fn toggle(&mut self, path: &Path, cx: &mut Context<'_, Self>) {
+        if let State::Ready(a) = &mut self.state {
+            a.plan.toggle(path);
+            cx.notify();
+        }
+    }
+
+    fn open_confirm(&mut self, cx: &mut Context<'_, Self>) {
+        if let State::Ready(a) = &self.state
+            && a.plan.selected_count() > 0
+        {
+            self.dialog = Dialog::Confirm;
+            cx.notify();
+        }
+    }
+
+    /// Closes the dialog; after a cleanup, rescans so the window shows the
+    /// disk as it is now.
+    fn close_dialog(&mut self, cx: &mut Context<'_, Self>) {
+        let cleaned = matches!(self.dialog, Dialog::Done(_));
+        self.dialog = Dialog::Closed;
+        if cleaned {
+            self.start_scan(cx);
+        }
+        cx.notify();
+    }
+
+    fn move_to_trash(&mut self, cx: &mut Context<'_, Self>) {
+        let State::Ready(a) = &self.state else { return };
+        let items: Vec<Suggestion> = a.plan.selected().cloned().collect();
+        self.dialog = Dialog::Running;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let outcomes = cx
+                .background_executor()
+                .spawn(async move {
+                    let refs: Vec<&Suggestion> = items.iter().collect();
+                    clean::apply(&refs, Method::Trash)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if matches!(this.dialog, Dialog::Running) {
+                    this.dialog = Dialog::Done(outcomes);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
 }
 
 fn analyze(path: &Path) -> Result<Analysis, String> {
@@ -170,10 +249,12 @@ fn analyze(path: &Path) -> Result<Analysis, String> {
     let mut suggestions = suggest(&result.root, &rules, SystemTime::now());
     suggestions.retain(|s| s.size >= MIN_SUGGESTION);
     let marks = Marks::new(&suggestions, &result.root.path);
+    let plan = Plan::new(&suggestions, Safety::Safe);
     Ok(Analysis {
         root: Arc::new(result.root),
         suggestions,
         marks,
+        plan,
         unreadable: result.errors.len(),
         elapsed: Duration::ZERO,
     })
@@ -247,9 +328,11 @@ impl Render for SusuharaiApp {
             .bg(rgb(color::BG))
             .text_color(rgb(color::FG))
             .text_sm()
+            .relative()
             .child(self.top_bar(cx))
             .child(body)
             .child(self.status_bar())
+            .when_some(self.dialog_view(cx), ParentElement::child)
     }
 }
 
@@ -419,6 +502,80 @@ impl SusuharaiApp {
             .children(elements)
     }
 
+    fn suggestion_row(
+        i: usize,
+        s: &Suggestion,
+        plan: &Plan,
+        cx: &Context<'_, Self>,
+    ) -> impl IntoElement {
+        let target = s.path.clone();
+        let toggle_path = s.path.clone();
+        let check = match (s.safety, plan.is_selected(&s.path)) {
+            (Safety::Danger, _) => Check::Disabled,
+            (_, true) => Check::On,
+            (_, false) => Check::Off,
+        };
+        let idle = s
+            .idle_days
+            .map_or_else(String::new, |d| format!("idle {d}d"));
+        div()
+            .id(("suggestion", i))
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(rgb(color::BORDER))
+            .cursor_pointer()
+            .hover(|d| d.bg(rgb(color::BORDER)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let State::Ready(a) = &this.state else { return };
+                let parent = target.parent().unwrap_or(&target);
+                if let Some(chain) = chain_to(&a.root, parent) {
+                    this.zoom_to(chain, cx);
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        check_box(("check", i), check).when(check != Check::Disabled, |d| {
+                            d.on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle(&toggle_path, cx);
+                            }))
+                        }),
+                    )
+                    .child(badge(s.safety))
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(human_size(s.size)),
+                    )
+                    .child(div().flex_1().truncate().child(s.rule_name.clone()))
+                    .child(div().text_xs().text_color(rgb(color::MUTED)).child(idle)),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(color::MUTED))
+                    .text_ellipsis_start()
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .child(s.path.display().to_string()),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(color::MUTED))
+                    .line_clamp(2)
+                    .child(s.reason.clone()),
+            )
+    }
+
     fn sidebar(a: &Analysis, cx: &Context<'_, Self>) -> impl IntoElement {
         let total = |s: Safety| -> u64 {
             a.suggestions
@@ -427,60 +584,11 @@ impl SusuharaiApp {
                 .map(|x| x.size)
                 .sum()
         };
-        let rows = a.suggestions.iter().enumerate().map(|(i, s)| {
-            let target = s.path.clone();
-            let idle = s
-                .idle_days
-                .map_or_else(String::new, |d| format!("idle {d}d"));
-            div()
-                .id(("suggestion", i))
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .px_3()
-                .py_2()
-                .border_b_1()
-                .border_color(rgb(color::BORDER))
-                .cursor_pointer()
-                .hover(|d| d.bg(rgb(color::BORDER)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let State::Ready(a) = &this.state else { return };
-                    let parent = target.parent().unwrap_or(&target);
-                    if let Some(chain) = chain_to(&a.root, parent) {
-                        this.zoom_to(chain, cx);
-                    }
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(badge(s.safety))
-                        .child(
-                            div()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child(human_size(s.size)),
-                        )
-                        .child(div().flex_1().truncate().child(s.rule_name.clone()))
-                        .child(div().text_xs().text_color(rgb(color::MUTED)).child(idle)),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(color::MUTED))
-                        .text_ellipsis_start()
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .child(s.path.display().to_string()),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(color::MUTED))
-                        .line_clamp(2)
-                        .child(s.reason.clone()),
-                )
-        });
+        let rows = a
+            .suggestions
+            .iter()
+            .enumerate()
+            .map(|(i, s)| Self::suggestion_row(i, s, &a.plan, cx));
 
         div()
             .w(px(SIDEBAR_W))
@@ -516,6 +624,149 @@ impl SusuharaiApp {
                     .overflow_y_scroll()
                     .children(rows),
             )
+            .child(
+                div()
+                    .p_3()
+                    .border_t_1()
+                    .border_color(rgb(color::BORDER))
+                    .child(
+                        primary_button(
+                            "open-clean",
+                            trash_label(a.plan.selected_count(), a.plan.selected_size()),
+                        )
+                        .when(a.plan.selected_count() == 0, |b| {
+                            b.opacity(DISABLED_OPACITY)
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| this.open_confirm(cx))),
+                    ),
+            )
+    }
+
+    fn dialog_view(&self, cx: &Context<'_, Self>) -> Option<AnyElement> {
+        let State::Ready(a) = &self.state else {
+            return None;
+        };
+        let panel = match &self.dialog {
+            Dialog::Closed => return None,
+            Dialog::Confirm => Self::confirm_panel(&a.plan, cx),
+            Dialog::Running => dialog_panel()
+                .child(dialog_title("Moving to the trash…"))
+                .child(muted(trash_label(
+                    a.plan.selected_count(),
+                    a.plan.selected_size(),
+                )))
+                .into_any_element(),
+            Dialog::Done(outcomes) => Self::done_panel(outcomes, cx),
+        };
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(color::SCRIM))
+                .child(panel)
+                .into_any_element(),
+        )
+    }
+
+    fn confirm_panel(plan: &Plan, cx: &Context<'_, Self>) -> AnyElement {
+        let rows = plan.selected().map(|s| {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .py_1()
+                .child(badge(s.safety))
+                .child(div().flex_none().child(human_size(s.size)))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_xs()
+                        .text_color(rgb(color::MUTED))
+                        .text_ellipsis_start()
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .child(s.path.display().to_string()),
+                )
+        });
+        dialog_panel()
+            .child(dialog_title(format!(
+                "Move {} to the trash?",
+                items(plan.selected_count())
+            )))
+            .child(muted(format!(
+                "This frees {}. You can restore the items from the trash until you empty it.",
+                human_size(plan.selected_size())
+            )))
+            .child(
+                div()
+                    .id("plan-items")
+                    .h(px(DIALOG_LIST_H))
+                    .overflow_y_scroll()
+                    .border_1()
+                    .border_color(rgb(color::BORDER))
+                    .rounded_md()
+                    .px_2()
+                    .children(rows),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        button("cancel", "Cancel")
+                            .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
+                    )
+                    .child(
+                        primary_button("confirm-clean", "Move to trash".into())
+                            .on_click(cx.listener(|this, _, _, cx| this.move_to_trash(cx))),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn done_panel(outcomes: &[Outcome], cx: &Context<'_, Self>) -> AnyElement {
+        let moved: Vec<&Outcome> = outcomes.iter().filter(|o| o.ok).collect();
+        let failed: Vec<&Outcome> = outcomes.iter().filter(|o| !o.ok).collect();
+        let freed: u64 = moved.iter().map(|o| o.size).sum();
+        let failures = failed.iter().map(|o| {
+            div().text_xs().child(format!(
+                "{}: {}",
+                o.path.display(),
+                o.error.as_deref().unwrap_or("unknown error")
+            ))
+        });
+        dialog_panel()
+            .child(dialog_title(format!(
+                "Moved {} to the trash",
+                items(moved.len())
+            )))
+            .child(muted(format!("Freed {}.", human_size(freed))))
+            .when(!failed.is_empty(), |d| {
+                d.child(
+                    div()
+                        .text_color(rgb(color::DANGER))
+                        .child(format!("{} could not be moved:", items(failed.len()))),
+                )
+                .child(
+                    div()
+                        .id("failures")
+                        .max_h(px(DIALOG_LIST_H))
+                        .overflow_y_scroll()
+                        .children(failures),
+                )
+            })
+            .child(
+                div().flex().justify_end().child(
+                    primary_button("close-clean", "Close and rescan".into())
+                        .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
+                ),
+            )
+            .into_any_element()
     }
 
     fn status_bar(&self) -> impl IntoElement {
@@ -559,6 +810,96 @@ impl SusuharaiApp {
     }
 }
 
+/// State of a selection check box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Check {
+    On,
+    Off,
+    /// Shown for items that can never be cleaned.
+    Disabled,
+}
+
+fn check_box(id: impl Into<gpui::ElementId>, check: Check) -> gpui::Stateful<gpui::Div> {
+    let base = div()
+        .id(id)
+        .size(px(CHECK_SIZE))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_sm()
+        .border_1()
+        .text_xs();
+    match check {
+        Check::On => base
+            .cursor_pointer()
+            .border_color(rgb(color::SAFE))
+            .bg(rgb(color::SAFE))
+            .text_color(Hsla::black())
+            .child("✓"),
+        Check::Off => base.cursor_pointer().border_color(rgb(color::MUTED)),
+        Check::Disabled => base.border_color(rgb(color::BORDER)),
+    }
+}
+
+/// "1 item", "3 items".
+fn items(count: usize) -> String {
+    if count == 1 {
+        "1 item".to_owned()
+    } else {
+        format!("{count} items")
+    }
+}
+
+/// Label of the button that opens the cleanup dialog.
+fn trash_label(count: usize, bytes: u64) -> SharedString {
+    if count == 0 {
+        "Select items to clean".into()
+    } else {
+        format!("Move {} ({}) to trash", items(count), human_size(bytes)).into()
+    }
+}
+
+fn dialog_panel() -> gpui::Div {
+    div()
+        .w(px(DIALOG_W))
+        .flex()
+        .flex_col()
+        .gap_3()
+        .p_4()
+        .bg(rgb(color::PANEL))
+        .border_1()
+        .border_color(rgb(color::BORDER))
+        .rounded_lg()
+}
+
+fn dialog_title(text: impl Into<SharedString>) -> impl IntoElement {
+    div()
+        .font_weight(gpui::FontWeight::BOLD)
+        .text_base()
+        .child(text.into())
+}
+
+fn muted(text: impl Into<SharedString>) -> impl IntoElement {
+    div().text_color(rgb(color::MUTED)).child(text.into())
+}
+
+/// The main action of a panel, filled with the "safe" color.
+fn primary_button(id: &'static str, label: SharedString) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex()
+        .justify_center()
+        .px_3()
+        .py_1()
+        .rounded_md()
+        .bg(rgb(color::SAFE))
+        .text_color(Hsla::black())
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .cursor_pointer()
+        .child(label)
+}
+
 fn button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
@@ -593,7 +934,17 @@ fn summary(s: Safety, bytes: u64) -> impl IntoElement {
 
 #[cfg(test)]
 mod tests {
-    use super::Scans;
+    use super::{Scans, items, trash_label};
+
+    #[test]
+    fn trash_label_counts_items_and_bytes() {
+        assert_eq!(trash_label(0, 0).as_ref(), "Select items to clean");
+        assert_eq!(
+            trash_label(1, 2 * 1024 * 1024).as_ref(),
+            "Move 1 item (2.0 MiB) to trash"
+        );
+        assert_eq!(items(3), "3 items");
+    }
 
     #[test]
     fn only_the_latest_scan_is_current() {
