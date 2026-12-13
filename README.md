@@ -177,7 +177,7 @@ layers over the same data.
 - [x] Hard-link aware sizes (pnpm stores and package caches are counted once)
 - [ ] Faster scanning on NTFS by reading the MFT (needs administrator rights)
 - [x] More rules: Gradle, Maven, Python venvs, pip, Go, Cargo registry, Yarn,
-      pnpm, JS framework caches, Xcode, Docker, Chromium and Firefox caches
+      pnpm, JS framework caches, Xcode, Docker, browser caches
       (WSL disks are covered by the virtual-disk rule)
 
 ## License

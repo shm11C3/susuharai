@@ -341,6 +341,7 @@ struct SnapshotSaved<'a> {
     taken_at: u64,
     total: u64,
     entries: usize,
+    unreadable: usize,
 }
 
 pub(crate) fn print_snapshot_saved(
@@ -356,6 +357,7 @@ pub(crate) fn print_snapshot_saved(
         taken_at: snapshot.taken_at,
         total: snapshot.total,
         entries: snapshot.entries.len(),
+        unreadable: snapshot.unreadable,
     };
     if format == Format::Json {
         return write_json(out, &report);
@@ -367,6 +369,13 @@ pub(crate) fn print_snapshot_saved(
         human_size(snapshot.total),
         snapshot.entries.len()
     )?;
+    if snapshot.unreadable > 0 {
+        writeln!(
+            out,
+            "Warning: {} entries could not be read and are missing from it.",
+            snapshot.unreadable
+        )?;
+    }
     writeln!(out, "Compare snapshots with `susuharai diff <path>`.")?;
     Ok(())
 }
@@ -441,6 +450,8 @@ struct DiffReport<'a> {
     to: u64,
     total_before: u64,
     total_after: u64,
+    unreadable_before: usize,
+    unreadable_after: usize,
     changes: Vec<DiffItem<'a>>,
 }
 
@@ -472,6 +483,8 @@ pub(crate) fn print_diff(
                 to: to.taken_at,
                 total_before: from.total,
                 total_after: to.total,
+                unreadable_before: from.unreadable,
+                unreadable_after: to.unreadable,
                 changes,
             },
         );
@@ -485,6 +498,14 @@ pub(crate) fn print_diff(
         human_size(from.total),
         human_size(to.total)
     )?;
+    if from.unreadable > 0 || to.unreadable > 0 {
+        writeln!(
+            out,
+            "Warning: some entries could not be read ({} then, {} now), so a change may \
+             only mean they became readable or unreadable.\n",
+            from.unreadable, to.unreadable
+        )?;
+    }
     if shown.is_empty() {
         writeln!(out, "No folder changed by 1 MiB or more.")?;
     }
@@ -731,7 +752,9 @@ pub(crate) fn print_agent_context(
 mod tests {
     use std::path::PathBuf;
 
-    use super::{Format, Method, Outcome, print_clean};
+    use susuharai_core::history::{SNAPSHOT_SCHEMA, Snapshot};
+
+    use super::{Format, Method, Outcome, print_clean, print_diff};
 
     fn applied(method: Method) -> String {
         let outcome = Outcome {
@@ -763,5 +786,33 @@ mod tests {
 
         assert!(text.contains("deleted"), "{text}");
         assert!(text.contains("freed 1.0 KiB"), "{text}");
+    }
+
+    fn snapshot(taken_at: u64, unreadable: usize) -> Snapshot {
+        Snapshot {
+            schema: SNAPSHOT_SCHEMA.to_owned(),
+            root: PathBuf::from("/r"),
+            taken_at,
+            total: 0,
+            entries: Vec::new(),
+            unreadable,
+        }
+    }
+
+    #[test]
+    fn diff_warns_when_a_snapshot_missed_entries() {
+        let diff = |unreadable| {
+            let mut out = Vec::new();
+            let (from, to) = (snapshot(1, 0), snapshot(2, unreadable));
+            print_diff(&mut out, &from, &to, &[], 10, Format::Human).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+
+        assert!(
+            diff(3).contains("could not be read (0 then, 3 now)"),
+            "{}",
+            diff(3)
+        );
+        assert!(!diff(0).contains("could not be read"), "{}", diff(0));
     }
 }
