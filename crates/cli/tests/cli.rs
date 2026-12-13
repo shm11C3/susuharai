@@ -245,6 +245,70 @@ fn watch_saves_a_snapshot_and_reports_low_space() {
 }
 
 #[test]
+fn agent_context_summarizes_in_json_and_compact_text() {
+    let dir = fixture();
+    let data = tempfile::tempdir().expect("create data dir");
+    let root = dir.path().to_str().unwrap();
+
+    let v = run_json_with_data(
+        data.path(),
+        &["agent-context", root, "--min-size", "0", "--json"],
+    );
+    assert_eq!(v["schema"], "susuharai/agent-context/v1");
+    assert_eq!(v["total"], 502);
+    assert_eq!(v["reclaimable"]["safe"], 500);
+    assert_eq!(v["suggestions"][0]["rule_id"], "rust-target-profile");
+    assert!(
+        v["largest"][0]["path"].as_str().unwrap().ends_with("rs"),
+        "{v}"
+    );
+    assert!(v["drive"]["total"].as_u64().unwrap() > 0, "{v}");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_susuharai"))
+        .args(["agent-context", root, "--min-size", "0"])
+        .env("SUSUHARAI_DATA_DIR", data.path())
+        .output()
+        .expect("run agent-context");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("rust-target-profile"), "{text}");
+    assert!(text.lines().count() < 40, "compact: {text}");
+}
+
+#[test]
+fn mcp_answers_one_json_line_per_request() {
+    use std::io::Write as _;
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_susuharai"))
+        .arg("mcp")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("start susuharai mcp");
+    let mut stdin = child.stdin.take().expect("stdin");
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-06-18"}}}}"#
+    )
+    .expect("send initialize");
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+    )
+    .expect("send notification");
+    writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list"}}"#).expect("send list");
+    drop(stdin);
+
+    let out = child.wait_with_output().expect("wait for mcp");
+    let lines: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("each line is JSON"))
+        .collect();
+    assert_eq!(lines.len(), 2, "the notification gets no answer: {lines:?}");
+    assert_eq!(lines[0]["id"], 1);
+    assert_eq!(lines[1]["result"]["tools"][0]["name"], "agent_context");
+}
+
+#[test]
 fn watch_still_alerts_when_the_snapshot_cannot_be_saved() {
     let dir = fixture();
     let blocked = tempfile::tempdir().expect("create temp dir");

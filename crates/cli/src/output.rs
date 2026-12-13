@@ -22,6 +22,7 @@ const SNAPSHOT_SAVED_SCHEMA: &str = "susuharai/snapshot-saved/v1";
 const HISTORY_SCHEMA: &str = "susuharai/history/v1";
 const DIFF_SCHEMA: &str = "susuharai/diff/v1";
 const WATCH_SCHEMA: &str = "susuharai/watch/v1";
+const AGENT_CONTEXT_SCHEMA: &str = "susuharai/agent-context/v1";
 
 /// How a command prints its result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -569,6 +570,180 @@ pub(crate) fn print_watch(
     }
     for alert in alerts {
         writeln!(out, "ALERT  {}", alert.message())?;
+    }
+    Ok(())
+}
+
+/// Growth between two snapshots, for the agent context.
+pub(crate) struct Growth<'a> {
+    pub(crate) from: &'a Snapshot,
+    pub(crate) to: &'a Snapshot,
+    pub(crate) changes: Vec<Change>,
+}
+
+/// Everything `agent-context` summarizes.
+pub(crate) struct AgentContext<'a> {
+    pub(crate) result: &'a ScanResult,
+    pub(crate) suggestions: &'a [Suggestion],
+    pub(crate) drive: Option<DiskSpace>,
+    pub(crate) growth: Option<Growth<'a>>,
+    pub(crate) top: usize,
+}
+
+#[derive(Serialize)]
+struct SizedPath<'a> {
+    path: &'a Path,
+    size: u64,
+}
+
+#[derive(Serialize)]
+struct ContextSuggestion<'a> {
+    path: &'a Path,
+    size: u64,
+    safety: &'static str,
+    rule_id: &'a str,
+    idle_days: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    how_to_clean: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct ContextGrowth<'a> {
+    from: u64,
+    to: u64,
+    delta: i128,
+    top_changes: Vec<DiffItem<'a>>,
+}
+
+#[derive(Serialize)]
+struct AgentContextReport<'a> {
+    schema: &'static str,
+    root: &'a Path,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    drive: Option<DiskSpace>,
+    total: u64,
+    unreadable: usize,
+    largest: Vec<SizedPath<'a>>,
+    reclaimable: Reclaimable,
+    suggestions: Vec<ContextSuggestion<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    growth: Option<ContextGrowth<'a>>,
+}
+
+/// Changes listed in the agent context's growth section.
+const CONTEXT_CHANGES: usize = 5;
+
+impl<'a> AgentContextReport<'a> {
+    fn new(c: &'a AgentContext<'a>) -> Self {
+        let root = &c.result.root;
+        Self {
+            schema: AGENT_CONTEXT_SCHEMA,
+            root: &root.path,
+            drive: c.drive,
+            total: root.size,
+            unreadable: c.result.errors.len(),
+            largest: root
+                .children
+                .iter()
+                .take(c.top)
+                .map(|n| SizedPath {
+                    path: &n.path,
+                    size: n.size,
+                })
+                .collect(),
+            reclaimable: Reclaimable {
+                safe: total(c.suggestions, Safety::Safe),
+                review: total(c.suggestions, Safety::Review),
+            },
+            suggestions: c
+                .suggestions
+                .iter()
+                .take(c.top)
+                .map(|s| ContextSuggestion {
+                    path: &s.path,
+                    size: s.size,
+                    safety: safety_label(s.safety),
+                    rule_id: &s.rule_id,
+                    idle_days: s.idle_days,
+                    how_to_clean: s.how_to_clean.as_deref(),
+                })
+                .collect(),
+            growth: c.growth.as_ref().map(|g| ContextGrowth {
+                from: g.from.taken_at,
+                to: g.to.taken_at,
+                delta: i128::from(g.to.total) - i128::from(g.from.total),
+                top_changes: g
+                    .changes
+                    .iter()
+                    .take(CONTEXT_CHANGES)
+                    .map(|ch| DiffItem {
+                        path: &ch.path,
+                        before: ch.before,
+                        after: ch.after,
+                        delta: ch.delta(),
+                    })
+                    .collect(),
+            }),
+        }
+    }
+}
+
+pub(crate) fn print_agent_context(
+    out: &mut impl Write,
+    context: &AgentContext<'_>,
+    format: Format,
+) -> Result<()> {
+    let r = AgentContextReport::new(context);
+    if format == Format::Json {
+        return write_json(out, &r);
+    }
+    writeln!(out, "# susuharai: {}", r.root.display())?;
+    if let Some(d) = r.drive {
+        writeln!(
+            out,
+            "drive: {} free of {} ({:.0}%)",
+            human_size(d.available),
+            human_size(d.total),
+            ratio(d.available, d.total) * 100.0
+        )?;
+    }
+    writeln!(
+        out,
+        "total: {}; reclaimable: {} safe, {} review",
+        human_size(r.total),
+        human_size(r.reclaimable.safe),
+        human_size(r.reclaimable.review)
+    )?;
+    writeln!(out, "\n## largest")?;
+    for e in &r.largest {
+        writeln!(out, "{:>10}  {}", human_size(e.size), e.path.display())?;
+    }
+    writeln!(
+        out,
+        "\n## suggestions (size, safety, rule, path; how to clean)"
+    )?;
+    for s in &r.suggestions {
+        writeln!(
+            out,
+            "{:>10}  {:<6}  {}  {}{}",
+            human_size(s.size),
+            s.safety,
+            s.rule_id,
+            s.path.display(),
+            s.how_to_clean
+                .map_or_else(String::new, |h| format!("; {h}"))
+        )?;
+    }
+    if let Some(g) = &r.growth {
+        writeln!(
+            out,
+            "\n## growth since {}: {}",
+            utc_datetime(g.from),
+            signed_size(g.delta)
+        )?;
+        for c in &g.top_changes {
+            writeln!(out, "{:>11}  {}", signed_size(c.delta), c.path.display())?;
+        }
     }
     Ok(())
 }

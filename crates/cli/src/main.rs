@@ -1,5 +1,6 @@
 //! `susuharai` command-line interface.
 
+mod mcp;
 mod notify;
 mod output;
 mod schedule;
@@ -115,6 +116,19 @@ enum Command {
     /// scheduler (Task Scheduler, launchd or a systemd user timer) with the
     /// same thresholds, and --uninstall removes it.
     Watch(WatchArgs),
+    /// Summarize a path for an AI agent: drive space, largest folders,
+    /// suggestions and growth, small enough for a model's context.
+    AgentContext(AgentContextArgs),
+    /// Serve the commands to AI agents over the Model Context Protocol
+    /// (JSON-RPC on stdin and stdout).
+    ///
+    /// The tools are read-only unless --allow-clean is given; even then,
+    /// `clean` only deletes the items of a plan made by `preview_clean`.
+    Mcp {
+        /// Also offer the `preview_clean` and `clean` tools.
+        #[arg(long)]
+        allow_clean: bool,
+    },
     /// List the cleanup rules in use.
     Rules {
         #[command(flatten)]
@@ -135,6 +149,25 @@ impl RuleArgs {
     fn load(&self) -> Result<Vec<Rule>> {
         Ok(load_rules(&self.files)?)
     }
+}
+
+#[derive(clap::Args)]
+struct AgentContextArgs {
+    path: PathBuf,
+    #[command(flatten)]
+    rules: RuleArgs,
+    /// Hide suggestions smaller than this many bytes.
+    #[arg(long, default_value_t = DEFAULT_MIN_SIZE)]
+    min_size: u64,
+    /// Number of folders and suggestions to list.
+    #[arg(long, default_value_t = 10)]
+    top: usize,
+    /// Growth is measured against the snapshot this many days older than
+    /// the newest one.
+    #[arg(long, default_value_t = 7)]
+    since: u64,
+    #[command(flatten)]
+    output: OutputArgs,
 }
 
 #[derive(clap::Args)]
@@ -298,6 +331,15 @@ fn run(command: Command, out: &mut impl Write) -> Result<()> {
             output::print_diff(out, base, newest, &changes, top, output.format())
         }
         Command::Watch(args) => watch(&args, out),
+        Command::AgentContext(args) => agent_context(&args, out),
+        Command::Mcp { allow_clean } => {
+            let access = if allow_clean {
+                mcp::Access::AllowClean
+            } else {
+                mcp::Access::ReadOnly
+            };
+            mcp::serve(std::io::stdin().lock(), out, access)
+        }
         Command::Rules { rules, output } => {
             output::print_rules(out, &rules.load()?, output.format())
         }
@@ -342,6 +384,29 @@ fn watch(args: &WatchArgs, out: &mut impl Write) -> Result<()> {
     saved
         .map(|_| ())
         .context("the alerts were reported, but the snapshot could not be saved")
+}
+
+fn agent_context(args: &AgentContextArgs, out: &mut impl Write) -> Result<()> {
+    let path = absolute(&args.path)?;
+    let (result, suggestions) = analyze(&path, &args.rules, args.min_size)?;
+    // History is optional context: without a data folder there is no growth.
+    let snapshots = store().and_then(|s| Ok(s.list(&path)?)).unwrap_or_default();
+    let growth = snapshots.last().and_then(|newest| {
+        let base = baseline(&snapshots, args.since.saturating_mul(SECS_PER_DAY))?;
+        Some(output::Growth {
+            from: base,
+            to: newest,
+            changes: diff(base, newest),
+        })
+    });
+    let context = output::AgentContext {
+        result: &result,
+        suggestions: &suggestions,
+        drive: disk_space(&path).ok(),
+        growth,
+        top: args.top,
+    };
+    output::print_agent_context(out, &context, args.output.format())
 }
 
 /// The command line a scheduled run uses: the same path, thresholds and
