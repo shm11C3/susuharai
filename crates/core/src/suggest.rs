@@ -98,6 +98,7 @@ mod tests {
         write(&rs.join("target/release/app.exe"), 300);
         let js = dir.path().join("js");
         write(&js.join("package.json"), 1);
+        write(&js.join("package-lock.json"), 1);
         write(&js.join("node_modules/a/index.js"), 200);
         write(&js.join("node_modules/a/package.json"), 1);
         write(&js.join("node_modules/a/node_modules/b/index.js"), 100);

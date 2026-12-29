@@ -8,6 +8,10 @@
 #   suffix    - directories whose path ends with these components ("target/debug").
 #               With markers, one of the listed paths (relative to the match)
 #               must exist, so only real project folders match.
+#               With ancestor_markers, one of these names must exist in a
+#               folder above the match. The search stops below the home
+#               directory, so a stray file there does not match everything.
+#               With not_inside, matches below such a folder are skipped.
 #   extension - files with one of these extensions.
 # min_size (bytes) skips small matches.
 #
@@ -26,7 +30,10 @@ how_to_clean = "Delete target/debug or target/release. Keep the rest of target/,
 [rule.match]
 suffix = ["target/debug", "target/release"]
 markers = ["../../Cargo.toml"]
+not_inside = ["node_modules"]
 
+# Installed apps, editor extensions and global tools ship a node_modules that
+# no install command restores, so only those of a project match.
 [[rule]]
 id = "node-modules"
 name = "Node.js dependencies"
@@ -38,6 +45,8 @@ how_to_clean = "Delete the folder, then run the project's install command when y
 [rule.match]
 suffix = ["node_modules"]
 markers = ["../package.json"]
+ancestor_markers = ["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb", ".git"]
+not_inside = ["node_modules"]
 
 [[rule]]
 id = "gradle-build-output"
@@ -50,6 +59,7 @@ how_to_clean = "Run `gradle clean` (or `./gradlew clean`), or delete the folder.
 [rule.match]
 suffix = ["build"]
 markers = ["../build.gradle", "../build.gradle.kts"]
+not_inside = ["node_modules"]
 
 [[rule]]
 id = "maven-target"
@@ -62,6 +72,7 @@ how_to_clean = "Run `mvn clean`, or delete the folder."
 [rule.match]
 suffix = ["target"]
 markers = ["../pom.xml"]
+not_inside = ["node_modules"]
 
 [[rule]]
 id = "python-venv"
@@ -86,6 +97,8 @@ how_to_clean = "Delete the folder while the dev server is stopped."
 [rule.match]
 suffix = [".next", ".nuxt", ".turbo", ".parcel-cache", ".angular/cache"]
 markers = ["../package.json", "../../package.json"]
+ancestor_markers = ["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb", ".git"]
+not_inside = ["node_modules"]
 
 [[rule]]
 id = "cargo-build-dir"
@@ -111,12 +124,12 @@ paths = ["${LOCALAPPDATA}/npm-cache", "~/.npm/_cacache"]
 
 [[rule]]
 id = "nuget-cache"
-name = "NuGet package cache"
+name = "NuGet packages"
 category = "package-cache"
-safety = "safe"
+safety = "review"
 regenerable = true
-reason = "Downloaded .NET packages. Restore downloads them again."
-how_to_clean = "dotnet nuget locals all --clear"
+reason = "The packages .NET projects build against, not only a cache. Projects need a restore, which downloads them again, before they build; Visual Studio may need the solution reloaded."
+how_to_clean = "Run `dotnet nuget locals global-packages --clear`, then `dotnet restore` in the projects you work on."
 [rule.match]
 paths = ["~/.nuget/packages"]
 
@@ -201,10 +214,10 @@ paths = ["${LOCALAPPDATA}/Yarn/Cache", "~/.cache/yarn", "~/Library/Caches/Yarn"]
 id = "pnpm-store"
 name = "pnpm store"
 category = "package-cache"
-safety = "safe"
+safety = "review"
 regenerable = true
-reason = "Packages shared by pnpm projects. Projects keep working, and pnpm downloads missing packages on the next install."
-how_to_clean = "pnpm store prune removes packages no project uses; delete the folder to drop everything."
+reason = "Packages shared by pnpm projects. Tools installed with `pnpm add -g` and projects that use the global virtual store run directly from it, so they stop working without it until they are installed again."
+how_to_clean = "Run `pnpm store prune`, which removes only packages nothing uses. If you delete the folder, install your global tools and projects again."
 [rule.match]
 paths = ["${LOCALAPPDATA}/pnpm/store", "~/.local/share/pnpm/store", "~/Library/pnpm/store"]
 
