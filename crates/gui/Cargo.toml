@@ -19,5 +19,8 @@ susuharai-core.workspace = true
 gpui = "0.3"
 gpui_platform = "0.3"
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true

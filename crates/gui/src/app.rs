@@ -7,16 +7,17 @@ use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{
     AnyElement, Context, Hsla, PathPromptOptions, Pixels, Rgba, SharedString, Window, div,
-    prelude::*, px, rgb, rgba,
+    prelude::*, px, relative, rgb, rgba,
 };
 use susuharai_core::clean::{self, Method, Outcome, Plan};
 use susuharai_core::format::{human_size, ratio};
+use susuharai_core::progress::Progress;
 use susuharai_core::rules::{Env, RuleSet, Safety, load_rules};
-use susuharai_core::scan::{Node, scan};
-use susuharai_core::suggest::{Suggestion, suggest};
+use susuharai_core::scan::{Node, scan_with};
+use susuharai_core::suggest::{LiveSuggestions, Suggestion, suggest};
 use susuharai_core::treemap::Rect;
 
-use crate::layout::{Cell, HEADER, Marks, build_cells, chain_to, node_at};
+use crate::layout::{Cell, HEADER, Marks, build_cells, chain_towards, node_at};
 
 const TOP_H: f32 = 44.0;
 const STATUS_H: f32 = 28.0;
@@ -29,8 +30,10 @@ const MIN_LABEL_W: f64 = 56.0;
 const STRIP_H: f32 = 3.0;
 /// Suggestions smaller than this are not listed.
 const MIN_SUGGESTION: u64 = 1 << 20;
-/// How often the "Scanning…" timer refreshes.
-const TICK: Duration = Duration::from_millis(500);
+/// How often the window shows what a running scan has found.
+const TICK: Duration = Duration::from_millis(300);
+/// Height of the scan progress bar.
+const PROGRESS_H: f32 = 3.0;
 /// Width of the confirmation dialog.
 const DIALOG_W: f32 = 560.0;
 /// Height of the item list inside the confirmation dialog.
@@ -62,11 +65,14 @@ mod color {
     pub(super) const SCRIM: u32 = 0x000000b0;
 }
 
+/// What the window shows: a finished scan, or the part of a running one
+/// that is known so far.
 struct Analysis {
     root: Arc<Node>,
     suggestions: Vec<Suggestion>,
     marks: Marks,
-    /// What the user has chosen to delete.
+    /// What the user has chosen to delete. Empty while scanning: sizes and
+    /// suggestions can still change, so nothing can be selected yet.
     plan: Plan,
     unreadable: usize,
     elapsed: Duration,
@@ -83,8 +89,41 @@ enum Dialog {
     Done(Vec<Outcome>),
 }
 
+/// A running scan's results so far, shared with the scanning threads.
+#[derive(Debug, Default)]
+struct Live {
+    progress: Progress,
+    suggestions: LiveSuggestions,
+}
+
+impl Live {
+    /// What was found so far, or `None` if that is nothing.
+    fn preview(&self) -> Option<Analysis> {
+        let root = self.progress.tree()?;
+        let mut suggestions = self.suggestions.list();
+        suggestions.retain(|s| s.size >= MIN_SUGGESTION);
+        Some(Analysis {
+            marks: Marks::new(&suggestions, &root.path),
+            root: Arc::new(root),
+            suggestions,
+            plan: Plan::default(),
+            unreadable: 0,
+            elapsed: Duration::ZERO,
+        })
+    }
+
+    /// Stays below 100 because the suggestions are finished after the scan.
+    fn percent(&self) -> u8 {
+        self.progress.percent().min(99)
+    }
+}
+
 enum State {
-    Scanning(Instant),
+    Scanning {
+        live: Arc<Live>,
+        /// `None` until something was found.
+        preview: Option<Analysis>,
+    },
     Ready(Analysis),
     Failed(String),
 }
@@ -120,6 +159,8 @@ pub(crate) struct SusuharaiApp {
     root_path: PathBuf,
     state: State,
     scans: Scans,
+    /// Directories the last finished scan met, to tell how far the next is.
+    known_dirs: Option<u64>,
     dialog: Dialog,
     /// Child indices from the scan root to the node shown in the treemap.
     focus: Vec<usize>,
@@ -139,8 +180,12 @@ impl SusuharaiApp {
     ) -> Self {
         let mut app = Self {
             root_path,
-            state: State::Scanning(Instant::now()),
+            state: State::Scanning {
+                live: Arc::default(),
+                preview: None,
+            },
             scans: Scans::default(),
+            known_dirs: None,
             dialog: Dialog::Closed,
             focus: Vec::new(),
             hover: None,
@@ -183,29 +228,44 @@ impl SusuharaiApp {
     fn start_scan(&mut self, cx: &Context<'_, Self>) {
         let started = Instant::now();
         let id = self.scans.start();
-        self.state = State::Scanning(started);
+        let live = Arc::new(Live {
+            progress: self
+                .known_dirs
+                .map_or_else(Progress::default, Progress::expecting),
+            ..Live::default()
+        });
+        self.state = State::Scanning {
+            live: Arc::clone(&live),
+            preview: None,
+        };
         self.dialog = Dialog::Closed;
         self.focus.clear();
         self.hover = None;
 
         let path = self.root_path.clone();
         let rule_files = self.rule_files.clone();
+        let scanning = Arc::clone(&live);
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { analyze(&path, &rule_files) })
+                .spawn(async move {
+                    let result = analyze(&path, &rule_files, &scanning);
+                    result.map(|a| (a, scanning.progress.dirs()))
+                })
                 .await;
             this.update(cx, |this, cx| {
                 if !this.scans.is_current(id) {
                     return;
                 }
-                this.state = match result {
-                    Ok(mut a) => {
+                match result {
+                    Ok((mut a, dirs)) => {
                         a.elapsed = started.elapsed();
-                        State::Ready(a)
+                        this.known_dirs = Some(dirs);
+                        this.keep_focus_in(&a.root);
+                        this.state = State::Ready(a);
                     }
-                    Err(e) => State::Failed(e),
-                };
+                    Err(e) => this.state = State::Failed(e),
+                }
                 cx.notify();
             })
             .ok();
@@ -215,9 +275,13 @@ impl SusuharaiApp {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(TICK).await;
+                let live = Arc::clone(&live);
+                let found = cx
+                    .background_executor()
+                    .spawn(async move { live.preview() })
+                    .await;
                 let scanning = this.update(cx, |this, cx| {
-                    cx.notify();
-                    this.scans.is_current(id) && matches!(this.state, State::Scanning(_))
+                    this.scans.is_current(id) && this.show_preview(found, cx)
                 });
                 if !scanning.unwrap_or(false) {
                     break;
@@ -227,10 +291,61 @@ impl SusuharaiApp {
         .detach();
     }
 
+    /// Shows what a running scan has found, and returns whether the scan is
+    /// still running.
+    fn show_preview(&mut self, found: Option<Analysis>, cx: &mut Context<'_, Self>) -> bool {
+        if !matches!(self.state, State::Scanning { .. }) {
+            return false;
+        }
+        if let Some(a) = &found {
+            self.keep_focus_in(&a.root);
+        }
+        if let State::Scanning { preview, .. } = &mut self.state {
+            *preview = found;
+        }
+        cx.notify();
+        true
+    }
+
+    /// Points the focus at the same folder in `new`, the tree about to
+    /// replace the shown one. Entries change places as their sizes grow.
+    fn keep_focus_in(&mut self, new: &Node) {
+        self.focus = self
+            .analysis()
+            .and_then(|a| node_at(&a.root, &self.focus))
+            .map_or_else(Vec::new, |node| chain_towards(new, &node.path));
+    }
+
+    /// What the window shows, if there is anything to show yet.
+    const fn analysis(&self) -> Option<&Analysis> {
+        match &self.state {
+            State::Scanning { preview, .. } => preview.as_ref(),
+            State::Ready(a) => Some(a),
+            State::Failed(_) => None,
+        }
+    }
+
+    /// How much of the running scan is done; `None` when none is running.
+    fn scan_percent(&self) -> Option<u8> {
+        match &self.state {
+            State::Scanning { live, .. } => Some(live.percent()),
+            State::Ready(_) | State::Failed(_) => None,
+        }
+    }
+
     fn zoom_to(&mut self, chain: Vec<usize>, cx: &mut Context<'_, Self>) {
         self.focus = chain;
         self.hover = None;
         cx.notify();
+    }
+
+    /// Zooms to a folder by path, which stays right when a newer preview has
+    /// replaced the tree that was drawn.
+    fn zoom_to_path(&mut self, path: &Path, cx: &mut Context<'_, Self>) {
+        if let Some(a) = self.analysis() {
+            let chain = chain_towards(&a.root, path);
+            self.zoom_to(chain, cx);
+        }
     }
 
     fn toggle(&mut self, path: &Path, cx: &mut Context<'_, Self>) {
@@ -286,12 +401,16 @@ impl SusuharaiApp {
     }
 }
 
-fn analyze(path: &Path, rule_files: &[PathBuf]) -> Result<Analysis, String> {
+fn analyze(path: &Path, rule_files: &[PathBuf], live: &Live) -> Result<Analysis, String> {
     // Rule files are checked first: a typo in one should not cost a scan.
     let rules = load_rules(rule_files).map_err(|e| error_chain(&e))?;
     let rules = RuleSet::new(rules, &Env::from_system());
-    let result = scan(path).map_err(|e| format!("cannot scan {}: {e}", path.display()))?;
-    let mut suggestions = suggest(&result.root, &rules, SystemTime::now());
+    let now = SystemTime::now();
+    let result = scan_with(path, &live.progress, &|dir| {
+        live.suggestions.offer(dir, &rules, now);
+    })
+    .map_err(|e| format!("cannot scan {}: {e}", path.display()))?;
+    let mut suggestions = suggest(&result.root, &rules, now);
     suggestions.retain(|s| s.size >= MIN_SUGGESTION);
     let marks = Marks::new(&suggestions, &result.root.path);
     let mut plan = Plan::new(&suggestions, Safety::Safe);
@@ -350,14 +469,21 @@ fn cell_color(c: &Cell) -> Rgba {
 
 impl Render for SusuharaiApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        let percent = self.scan_percent();
         let body: AnyElement = match &self.state {
-            State::Scanning(started) => centered(format!(
-                "Scanning {} … {:.0}s",
-                self.root_path.display(),
-                started.elapsed().as_secs_f32()
-            )),
             State::Failed(e) => centered(e.clone()),
-            State::Ready(a) => {
+            State::Scanning {
+                live,
+                preview: None,
+            } => centered(format!(
+                "Scanning {} … {}%",
+                self.root_path.display(),
+                live.percent()
+            )),
+            State::Scanning {
+                preview: Some(a), ..
+            }
+            | State::Ready(a) => {
                 let viewport = window.viewport_size();
                 let width = f32::from(viewport.width) - SIDEBAR_W;
                 let height = f32::from(viewport.height) - TOP_H - STATUS_H;
@@ -366,7 +492,7 @@ impl Render for SusuharaiApp {
                     .flex_1()
                     .min_h_0()
                     .child(self.treemap(a, width.max(MIN_TREEMAP), height.max(MIN_TREEMAP), cx))
-                    .child(Self::sidebar(a, cx))
+                    .child(Self::sidebar(a, percent, cx))
                     .into_any_element()
             }
         };
@@ -380,10 +506,23 @@ impl Render for SusuharaiApp {
             .text_sm()
             .relative()
             .child(self.top_bar(cx))
+            .when_some(percent, |d, percent| d.child(progress_bar(percent)))
             .child(body)
             .child(self.status_bar())
             .when_some(self.dialog_view(cx), ParentElement::child)
     }
+}
+
+/// A thin line over the content that fills up as the scan advances. It
+/// lies on top so that nothing moves when it goes away.
+fn progress_bar(percent: u8) -> impl IntoElement {
+    div()
+        .absolute()
+        .left(px(0.))
+        .top(px(TOP_H - PROGRESS_H))
+        .h(px(PROGRESS_H))
+        .w(relative(f32::from(percent) / 100.0))
+        .bg(rgb(color::SAFE))
 }
 
 fn centered(text: String) -> AnyElement {
@@ -400,7 +539,7 @@ fn centered(text: String) -> AnyElement {
 impl SusuharaiApp {
     fn top_bar(&self, cx: &Context<'_, Self>) -> impl IntoElement {
         let mut crumbs = div().flex().items_center().gap_1().overflow_hidden();
-        if let State::Ready(a) = &self.state {
+        if let Some(a) = self.analysis() {
             for depth in 0..=self.focus.len() {
                 let chain = self.focus[..depth].to_vec();
                 let Some(node) = node_at(&a.root, &chain) else {
@@ -505,10 +644,12 @@ impl SusuharaiApp {
             let strip_w = reclaim.map(|bytes| to_px(rect.w * ratio(bytes, cell.size).min(1.0)));
             let mut chain = base.clone();
             chain.extend(&cell.chain);
-            let path = node_at(root, &chain)
-                .map_or_else(String::new, |node| node.path.display().to_string());
-            let (size, safety, is_dir, reclaimable) =
-                (cell.size, cell.safety, cell.is_dir, cell.reclaimable);
+            let node = node_at(root, &chain);
+            let path = node.map_or_else(String::new, |n| n.path.display().to_string());
+            // While scanning, the contents of deep folders are not known yet.
+            let can_open = node.is_some_and(|n| !n.children.is_empty());
+            let target = node.map(|n| n.path.clone()).filter(|_| can_open);
+            let (size, safety, reclaimable) = (cell.size, cell.safety, cell.reclaimable);
 
             div()
                 .id(("cell", index))
@@ -523,7 +664,7 @@ impl SusuharaiApp {
                 .overflow_hidden()
                 .text_xs()
                 .px_1()
-                .when(is_dir, Styled::cursor_pointer)
+                .when(can_open, Styled::cursor_pointer)
                 .hover(|style| style.border_color(rgb(color::FG)))
                 .when(show_label, |d| d.child(div().truncate().child(label)))
                 .when_some(strip_w, |d, strip| {
@@ -549,8 +690,8 @@ impl SusuharaiApp {
                     }
                 }))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if is_dir {
-                        this.zoom_to(chain.clone(), cx);
+                    if let Some(path) = &target {
+                        this.zoom_to_path(path, cx);
                     }
                 }))
         });
@@ -568,6 +709,7 @@ impl SusuharaiApp {
         i: usize,
         s: &Suggestion,
         plan: &Plan,
+        scanning: Option<u8>,
         cx: &Context<'_, Self>,
     ) -> impl IntoElement {
         let target = s.path.clone();
@@ -575,7 +717,7 @@ impl SusuharaiApp {
         let locked = plan.is_locked(&s.path);
         let check = match (s.safety, plan.is_selected(&s.path)) {
             (Safety::Danger, _) => Check::Disabled,
-            _ if locked => Check::Disabled,
+            _ if locked || scanning.is_some() => Check::Disabled,
             (_, true) => Check::On,
             (_, false) => Check::Off,
         };
@@ -594,11 +736,7 @@ impl SusuharaiApp {
             .cursor_pointer()
             .hover(|d| d.bg(rgb(color::BORDER)))
             .on_click(cx.listener(move |this, _, _, cx| {
-                let State::Ready(a) = &this.state else { return };
-                let parent = target.parent().unwrap_or(&target);
-                if let Some(chain) = chain_to(&a.root, parent) {
-                    this.zoom_to(chain, cx);
-                }
+                this.zoom_to_path(target.parent().unwrap_or(&target), cx);
             }))
             .child(
                 div()
@@ -648,7 +786,8 @@ impl SusuharaiApp {
             })
     }
 
-    fn sidebar(a: &Analysis, cx: &Context<'_, Self>) -> impl IntoElement {
+    /// `scanning` is how much of the running scan is done, if there is one.
+    fn sidebar(a: &Analysis, scanning: Option<u8>, cx: &Context<'_, Self>) -> impl IntoElement {
         let total = |s: Safety| -> u64 {
             a.suggestions
                 .iter()
@@ -660,7 +799,7 @@ impl SusuharaiApp {
             .suggestions
             .iter()
             .enumerate()
-            .map(|(i, s)| Self::suggestion_row(i, s, &a.plan, cx));
+            .map(|(i, s)| Self::suggestion_row(i, s, &a.plan, scanning, cx));
 
         div()
             .w(px(SIDEBAR_W))
@@ -704,7 +843,10 @@ impl SusuharaiApp {
                     .child(
                         primary_button(
                             "open-clean",
-                            delete_label(a.plan.selected_count(), a.plan.selected_size()),
+                            scanning.map_or_else(
+                                || delete_label(a.plan.selected_count(), a.plan.selected_size()),
+                                scanning_label,
+                            ),
                         )
                         .when(a.plan.selected_count() == 0, |b| {
                             b.opacity(DISABLED_OPACITY)
@@ -859,6 +1001,17 @@ impl SusuharaiApp {
                 }
             )
             .into(),
+            (
+                None,
+                State::Scanning {
+                    preview: Some(a), ..
+                },
+            ) => format!(
+                "{} in {} files so far",
+                human_size(a.root.size),
+                a.root.file_count
+            )
+            .into(),
             (None, _) => "".into(),
         };
         div()
@@ -872,7 +1025,10 @@ impl SusuharaiApp {
             .border_color(rgb(color::BORDER))
             .text_xs()
             .text_color(rgb(color::MUTED))
-            .child(div().truncate().child(text))
+            .child(div().flex_1().truncate().child(text))
+            .when_some(self.scan_percent(), |d, percent| {
+                d.child(div().flex_none().child(scanning_label(percent)))
+            })
     }
 }
 
@@ -945,6 +1101,10 @@ fn error_chain(error: &dyn Error) -> String {
         cause = e.source();
     }
     text
+}
+
+fn scanning_label(percent: u8) -> SharedString {
+    format!("Scanning… {percent}%").into()
 }
 
 fn delete_label(count: usize, bytes: u64) -> SharedString {
@@ -1043,9 +1203,13 @@ fn summary(s: Safety, bytes: u64) -> impl IntoElement {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::path::PathBuf;
 
-    use super::{Scans, add_paths, confirm_note, delete_label, error_chain, items, rules_label};
+    use super::{
+        Live, Scans, add_paths, analyze, confirm_note, delete_label, error_chain, items,
+        rules_label, scanning_label,
+    };
 
     #[test]
     fn added_rule_files_keep_their_order_without_duplicates() {
@@ -1092,6 +1256,32 @@ mod tests {
             "Delete 1 item (2.0 MiB)"
         );
         assert_eq!(items(3), "3 items");
+    }
+
+    #[test]
+    fn scanning_label_shows_the_percentage() {
+        assert_eq!(scanning_label(42).as_ref(), "Scanning… 42%");
+    }
+
+    #[test]
+    fn the_last_preview_shows_what_the_finished_scan_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let modules = dir.path().join("js/node_modules");
+        fs::create_dir_all(&modules).unwrap();
+        fs::write(dir.path().join("js/package.json"), "{}").unwrap();
+        fs::write(modules.join("big.js"), vec![0; 2 << 20]).unwrap();
+        let live = Live::default();
+        assert!(live.preview().is_none(), "nothing was found yet");
+
+        let done = analyze(dir.path(), &[], &live).unwrap();
+
+        let preview = live.preview().unwrap();
+        assert_eq!(preview.root.size, done.root.size);
+        assert_eq!(preview.suggestions.len(), 1);
+        assert_eq!(preview.suggestions[0].path, done.suggestions[0].path);
+        assert_eq!(preview.plan.selected_count(), 0, "not selectable yet");
+        assert_eq!(done.plan.selected_count(), 1);
+        assert_eq!(live.percent(), 99, "100 is for the finished window");
     }
 
     #[test]

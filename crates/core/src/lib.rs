@@ -8,6 +8,7 @@ pub mod alerts;
 pub mod clean;
 pub mod format;
 pub mod history;
+pub mod progress;
 pub mod rules;
 pub mod scan;
 pub mod suggest;

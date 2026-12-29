@@ -143,20 +143,22 @@ pub(crate) fn node_at<'a>(root: &'a Node, chain: &[usize]) -> Option<&'a Node> {
     chain.iter().try_fold(root, |n, &i| n.children.get(i))
 }
 
-/// Child indices from `root` to the node at `path`, if it is in the tree.
-pub(crate) fn chain_to(root: &Node, path: &Path) -> Option<Vec<usize>> {
+/// Child indices from `root` towards `path`, ending at the deepest folder on
+/// the way that has anything to show. That is `path` itself unless it is
+/// missing or empty, which happens while a scan is still filling the tree.
+pub(crate) fn chain_towards(root: &Node, path: &Path) -> Vec<usize> {
     let mut chain = Vec::new();
     let mut node = root;
-    while node.path != path {
-        let (i, next) = node
-            .children
-            .iter()
-            .enumerate()
-            .find(|(_, c)| path.starts_with(&c.path))?;
+    while let Some((i, next)) = node
+        .children
+        .iter()
+        .enumerate()
+        .find(|(_, c)| path.starts_with(&c.path) && !c.children.is_empty())
+    {
         chain.push(i);
         node = next;
     }
-    Some(chain)
+    chain
 }
 
 #[cfg(test)]
@@ -266,11 +268,20 @@ mod tests {
     }
 
     #[test]
-    fn chain_to_and_node_at_round_trip() {
+    fn chain_towards_stops_at_the_last_folder_with_contents() {
         let t = tree();
-        let chain = chain_to(&t, Path::new("/r/big/b")).unwrap();
-        assert_eq!(chain, [0, 1]);
-        assert_eq!(node_at(&t, &chain).unwrap().size, 200);
-        assert!(chain_to(&t, Path::new("/elsewhere")).is_none());
+        let chain = chain_towards(&t, Path::new("/r/big"));
+        assert_eq!(chain, [0]);
+        assert_eq!(node_at(&t, &chain).unwrap().size, 600);
+
+        assert_eq!(chain_towards(&t, Path::new("/r/big/new/deep")), [0]);
+        assert_eq!(
+            chain_towards(&t, Path::new("/r/small")),
+            Vec::<usize>::new()
+        );
+        assert_eq!(
+            chain_towards(&t, Path::new("/elsewhere")),
+            Vec::<usize>::new()
+        );
     }
 }
