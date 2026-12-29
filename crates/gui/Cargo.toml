@@ -19,5 +19,8 @@ susuharai-core.workspace = true
 gpui = "0.3"
 gpui_platform = "0.3"
 
+[build-dependencies]
+embed-resource = "3"
+
 [lints]
 workspace = true
