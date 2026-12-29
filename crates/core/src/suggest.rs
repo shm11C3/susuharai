@@ -148,6 +148,7 @@ mod tests {
         write(&rs.join("target/release/app.exe"), 300);
         let js = dir.path().join("js");
         write(&js.join("package.json"), 1);
+        write(&js.join("package-lock.json"), 1);
         write(&js.join("node_modules/a/index.js"), 200);
         write(&js.join("node_modules/a/package.json"), 1);
         write(&js.join("node_modules/a/node_modules/b/index.js"), 100);
@@ -161,22 +162,22 @@ mod tests {
         let rules = RuleSet::new(builtin_rules(), &Env::default());
 
         let found = suggest(&tree, &rules, SystemTime::now());
-        let summary: Vec<_> = found.iter().map(|s| (s.rule_id.as_str(), s.size)).collect();
+        let summary: Vec<_> = found
+            .iter()
+            .map(|s| (s.rule_id.as_str(), s.size, s.safety))
+            .collect();
 
         assert_eq!(
             summary,
             [
-                ("rust-target-profile", 500),
-                ("node-modules", 301),
-                ("rust-target-profile", 300)
+                ("rust-target-profile", 500, Safety::Safe),
+                // A project stops working without its dependencies, so they
+                // are never cleaned by default.
+                ("node-modules", 301, Safety::Review),
+                ("rust-target-profile", 300, Safety::Safe)
             ]
         );
-        assert!(
-            found
-                .iter()
-                .all(|s| s.safety == Safety::Safe && s.regenerable),
-            "{found:?}"
-        );
+        assert!(found.iter().all(|s| s.regenerable), "{found:?}");
     }
 
     #[test]

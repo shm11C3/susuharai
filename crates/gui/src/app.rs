@@ -1266,10 +1266,10 @@ mod tests {
     #[test]
     fn the_last_preview_shows_what_the_finished_scan_does() {
         let dir = tempfile::tempdir().unwrap();
-        let modules = dir.path().join("js/node_modules");
-        fs::create_dir_all(&modules).unwrap();
-        fs::write(dir.path().join("js/package.json"), "{}").unwrap();
-        fs::write(modules.join("big.js"), vec![0; 2 << 20]).unwrap();
+        let output = dir.path().join("rs/target/debug");
+        fs::create_dir_all(&output).unwrap();
+        fs::write(dir.path().join("rs/Cargo.toml"), "").unwrap();
+        fs::write(output.join("app.exe"), vec![0; 2 << 20]).unwrap();
         let live = Live::default();
         assert!(live.preview().is_none(), "nothing was found yet");
 

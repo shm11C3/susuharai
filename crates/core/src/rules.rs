@@ -41,7 +41,7 @@ pub enum Category {
 }
 
 /// Which entries a rule applies to. Exactly one of `paths`, `suffix` or
-/// `extension` is set; `markers` and `min_size` narrow the match further.
+/// `extension` is set; the other fields narrow the match further.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Matcher {
     /// Exact locations, with `~` and `${VAR}` expanded.
@@ -54,6 +54,13 @@ pub struct Matcher {
     /// such as `../package.json`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub markers: Vec<String>,
+    /// Names, one of which must exist in a directory above the match, such as
+    /// `package-lock.json`. The search stops below the home directory.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ancestor_markers: Vec<String>,
+    /// Directories, such as `node_modules`, below which nothing matches.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_inside: Vec<String>,
     /// File extensions without the dot, such as `vhdx`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extension: Vec<String>,
@@ -223,6 +230,7 @@ impl Env {
 #[derive(Debug)]
 pub struct RuleSet {
     rules: Vec<(Rule, Vec<PathBuf>)>,
+    home: Option<PathBuf>,
     /// Rules that can match an entry with a given name (see [`name_key`]),
     /// as indices into `rules`. Trees have millions of entries, so only
     /// these few rules are tried on each.
@@ -262,6 +270,7 @@ impl RuleSet {
         }
         Self {
             rules,
+            home: env.home.clone(),
             by_name,
             by_extension,
         }
@@ -279,7 +288,7 @@ impl RuleSet {
             return self
                 .rules
                 .iter()
-                .find(|(rule, paths)| matches(rule, paths, node))
+                .find(|(rule, paths)| matches(rule, paths, self.home.as_deref(), node))
                 .map(|(rule, _)| rule);
         };
         let named = self.by_name.get(&name_key(&name.to_string_lossy()));
@@ -294,14 +303,14 @@ impl RuleSet {
             .flatten()
             .filter(|&&i| {
                 let (rule, paths) = &self.rules[i];
-                matches(rule, paths, node)
+                matches(rule, paths, self.home.as_deref(), node)
             })
             .min()
             .map(|&i| &self.rules[i].0)
     }
 }
 
-fn matches(rule: &Rule, paths: &[PathBuf], node: &Node) -> bool {
+fn matches(rule: &Rule, paths: &[PathBuf], home: Option<&Path>, node: &Node) -> bool {
     let m = &rule.matcher;
     if m.min_size.is_some_and(|min| node.size < min) {
         return false;
@@ -312,7 +321,10 @@ fn matches(rule: &Rule, paths: &[PathBuf], node: &Node) -> bool {
     if !m.suffix.is_empty() {
         return node.is_dir
             && m.suffix.iter().any(|s| ends_with(&node.path, s))
-            && (m.markers.is_empty() || m.markers.iter().any(|mk| node.path.join(mk).exists()));
+            && (m.markers.is_empty() || m.markers.iter().any(|mk| node.path.join(mk).exists()))
+            && !is_inside(&node.path, &m.not_inside)
+            && (m.ancestor_markers.is_empty()
+                || has_ancestor_marker(&node.path, &m.ancestor_markers, home));
     }
     !node.is_dir
         && node.path.extension().is_some_and(|ext| {
@@ -320,6 +332,35 @@ fn matches(rule: &Rule, paths: &[PathBuf], node: &Node) -> bool {
                 .iter()
                 .any(|e| eq_name(e, &ext.to_string_lossy()))
         })
+}
+
+/// `path` made absolute, since a relative one hides the directories above
+/// the scanned one.
+fn absolute(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Whether a directory above `path` ends with one of `dirs`.
+fn is_inside(path: &Path, dirs: &[String]) -> bool {
+    if dirs.is_empty() {
+        return false;
+    }
+    absolute(path)
+        .ancestors()
+        .skip(1)
+        .any(|above| dirs.iter().any(|d| ends_with(above, d)))
+}
+
+/// Whether a directory above `path` contains one of `names`. The home
+/// directory counts only when it is the direct parent: a stray file there
+/// would otherwise vouch for everything below it.
+fn has_ancestor_marker(path: &Path, names: &[String], home: Option<&Path>) -> bool {
+    absolute(path)
+        .ancestors()
+        .skip(1)
+        .enumerate()
+        .take_while(|(i, above)| *i == 0 || home.is_none_or(|h| !same_path(h, above)))
+        .any(|(_, above)| names.iter().any(|n| above.join(n).exists()))
 }
 
 /// The names along `path`, with `.` dropped and `..` removing the name
@@ -646,13 +687,87 @@ mod tests {
         }
     }
 
+    /// Something stops working until the user acts, or data may be lost, so
+    /// these are never cleaned by default.
     #[test]
-    fn maven_repository_needs_review_for_locally_installed_artifacts() {
-        let rule = builtin_rules()
-            .into_iter()
-            .find(|r| r.id == "maven-repository")
-            .unwrap();
-        assert_eq!(rule.safety, Safety::Review);
+    fn data_that_is_not_restored_automatically_needs_review() {
+        let rules = builtin_rules();
+        for id in [
+            "maven-repository",
+            "node-modules",
+            "nuget-cache",
+            "pnpm-store",
+            "python-venv",
+        ] {
+            let rule = rules.iter().find(|r| r.id == id).unwrap();
+            assert_eq!(rule.safety, Safety::Review, "{id}");
+        }
+    }
+
+    #[test]
+    fn node_modules_match_only_in_projects() {
+        let cases = [
+            (
+                &["web/package.json", "web/package-lock.json"][..],
+                "web/node_modules",
+                true,
+            ),
+            // A workspace package: the lock file is at the root.
+            (
+                &["mono/pnpm-lock.yaml", "mono/apps/a/package.json"],
+                "mono/apps/a/node_modules",
+                true,
+            ),
+            (
+                &["repo/.git/HEAD", "repo/package.json"],
+                "repo/node_modules",
+                true,
+            ),
+            // An installed app or editor extension.
+            (
+                &["App/resources/app/package.json"],
+                "App/resources/app/node_modules",
+                false,
+            ),
+            // A global tool whose package ships its lock file.
+            (
+                &[
+                    "npm/node_modules/tool/package.json",
+                    "npm/node_modules/tool/yarn.lock",
+                ],
+                "npm/node_modules/tool/node_modules",
+                false,
+            ),
+            // A stray lock file in the home directory.
+            (
+                &["package-lock.json", "App/package.json"],
+                "App/node_modules",
+                false,
+            ),
+        ];
+        for (files, dir, matched) in cases {
+            let id = if matched { "node-modules" } else { "" };
+            assert_eq!(match_in_tree(files, dir), id, "{dir}");
+        }
+    }
+
+    #[test]
+    fn build_output_shipped_inside_node_modules_is_kept() {
+        for (file, dir) in [
+            ("Cargo.toml", "target/release"),
+            ("build.gradle", "build"),
+            ("pom.xml", "target"),
+            ("package.json", ".next"),
+        ] {
+            let package = "app/node_modules/pkg";
+            let files = [format!("{package}/{file}"), format!("{package}/yarn.lock")];
+            let files = files.each_ref().map(String::as_str);
+            assert_eq!(
+                match_in_tree(&files, &format!("{package}/{dir}")),
+                "",
+                "{dir}"
+            );
+        }
     }
 
     #[test]
@@ -684,7 +799,12 @@ mod tests {
         }
         let path = root.path().join(dir);
         fs::create_dir_all(&path).unwrap();
-        let set = RuleSet::new(builtin_rules(), &Env::default());
+        // Files above the temp dir must not influence the result.
+        let env = Env {
+            home: Some(root.path().to_path_buf()),
+            vars: HashMap::new(),
+        };
+        let set = RuleSet::new(builtin_rules(), &env);
         set.match_node(&dir_node(path, 1))
             .map_or_else(String::new, |r| r.id.clone())
     }
@@ -699,9 +819,13 @@ mod tests {
             ),
             (&["app/pom.xml"], "app/target", "maven-target"),
             (&["py/.venv/pyvenv.cfg"], "py/.venv", "python-venv"),
-            (&["web/package.json"], "web/.next", "js-framework-cache"),
             (
-                &["web/package.json"],
+                &["web/package.json", "web/yarn.lock"],
+                "web/.next",
+                "js-framework-cache",
+            ),
+            (
+                &["web/package.json", "web/yarn.lock"],
                 "web/.angular/cache",
                 "js-framework-cache",
             ),

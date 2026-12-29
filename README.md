@@ -133,7 +133,13 @@ reason = "Compiled output of a Cargo project. The next build recreates it."
 [rule.match]
 suffix = ["target/debug", "target/release"]
 markers = ["../../Cargo.toml"]   # only inside real Cargo projects
+not_inside = ["node_modules"]    # not what an installed package ships
 ```
+
+`ancestor_markers` looks for a file in any folder above the match (but not in
+your home directory). The `node-modules` rule uses it to find a lock file or
+`.git`, so the dependencies of installed apps, editor extensions and global
+tools are never suggested.
 
 ## Designed for AI agents
 
