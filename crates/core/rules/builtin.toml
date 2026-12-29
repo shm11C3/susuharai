@@ -31,9 +31,9 @@ markers = ["../../Cargo.toml"]
 id = "node-modules"
 name = "Node.js dependencies"
 category = "build-artifact"
-safety = "safe"
+safety = "review"
 regenerable = true
-reason = "Packages installed for a JavaScript project. `npm install` (or pnpm / yarn) restores them."
+reason = "Packages installed for a JavaScript project. The project does not run without them until `npm install` (or pnpm / yarn) restores them, so only delete them for projects you are not working on."
 how_to_clean = "Delete the folder, then run the project's install command when you work on it again."
 [rule.match]
 suffix = ["node_modules"]
