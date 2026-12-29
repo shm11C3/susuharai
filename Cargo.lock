@@ -4451,6 +4451,7 @@ dependencies = [
 name = "susuharai-gui"
 version = "0.1.0"
 dependencies = [
+ "embed-resource",
  "gpui",
  "gpui_platform",
  "susuharai-core",
