@@ -32,6 +32,20 @@ susuharai diff ~/Develop            # what grew since a week ago
 
 ### Desktop app
 
+There are no published downloads yet. On Windows, build an installer with:
+
+```powershell
+.\packaging\windows\build.ps1   # needs NSIS: winget install NSIS.NSIS
+```
+
+It writes `target\installer\susuharai-<version>-x64-setup.exe`, which installs
+the app for the current user (no administrator rights needed) with Start menu
+and desktop shortcuts and an entry in Windows' installed apps list. The
+installer holds the desktop app only, not the `susuharai` command, and is not
+signed.
+
+To run the app without installing it:
+
 ```sh
 cargo run -p susuharai-gui --release -- ~/Develop   # default: your home directory
 ```
@@ -166,6 +180,8 @@ crates/
   core/   scanner, rule engine, suggestions, cleanup, treemap layout (no UI)
   cli/    `susuharai` command (clap)
   gui/    desktop app (GPUI): treemap + suggestion panel
+packaging/
+  windows/  installer for the desktop app (NSIS)
 ```
 
 The core is UI-independent: the GUI, the CLI and the MCP server are thin
