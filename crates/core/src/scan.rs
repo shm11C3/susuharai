@@ -9,6 +9,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use crate::progress::{Place, Progress, outline};
+
 /// One file or directory in a scanned tree. Directory sizes are the sum of
 /// everything below them.
 #[derive(Debug, Clone)]
@@ -65,21 +67,136 @@ impl Found {
 ///
 /// Returns an error only if `root` itself cannot be read.
 pub fn scan(root: &Path) -> std::io::Result<ScanResult> {
-    let meta = std::fs::symlink_metadata(root)?;
-    let mut found = Found::default();
-    let mut node = if meta.is_dir() {
-        scan_dir(root.to_path_buf(), meta.modified().ok(), &mut found)
-    } else {
-        leaf(root.to_path_buf(), &meta, &mut found)
-    };
-    if !found.links.is_empty() {
-        let others = links_after_the_first(found.links);
-        count_links_once(&mut node, &others);
+    Walk {
+        progress: &Progress::default(),
+        weights: HashMap::new(),
+        on_dir: &|_| {},
     }
-    Ok(ScanResult {
-        root: node,
-        errors: found.errors,
-    })
+    .run(root)
+}
+
+/// Like [`scan`], but keeps `progress` up to date and calls `on_dir` with
+/// every directory as soon as everything below it is scanned.
+///
+/// `on_dir` runs on the scanning threads and sees sizes that count every
+/// hard link of a file.
+///
+/// # Errors
+///
+/// Returns an error only if `root` itself cannot be read.
+pub fn scan_with(
+    root: &Path,
+    progress: &Progress,
+    on_dir: &(dyn Fn(&Node) + Sync),
+) -> std::io::Result<ScanResult> {
+    let weights = if progress.needs_outline() {
+        outline(root)
+    } else {
+        HashMap::new()
+    };
+    Walk {
+        progress,
+        weights,
+        on_dir,
+    }
+    .run(root)
+}
+
+/// What every directory of one scan shares.
+struct Walk<'a> {
+    progress: &'a Progress,
+    /// How to split the progress between directories; see [`outline`].
+    weights: HashMap<PathBuf, u64>,
+    on_dir: &'a (dyn Fn(&Node) + Sync),
+}
+
+impl Walk<'_> {
+    fn run(&self, root: &Path) -> std::io::Result<ScanResult> {
+        let meta = std::fs::symlink_metadata(root)?;
+        let mut found = Found::default();
+        let mut node = if meta.is_dir() {
+            let place = self.progress.start(root);
+            self.dir(root.to_path_buf(), meta.modified().ok(), &place, &mut found)
+        } else {
+            leaf(root.to_path_buf(), &meta, &mut found)
+        };
+        if !found.links.is_empty() {
+            let others = links_after_the_first(found.links);
+            count_links_once(&mut node, &others);
+        }
+        Ok(ScanResult {
+            root: node,
+            errors: found.errors,
+        })
+    }
+
+    fn dir(
+        &self,
+        path: PathBuf,
+        modified: Option<SystemTime>,
+        place: &Place,
+        found: &mut Found,
+    ) -> Node {
+        use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
+
+        let mut files = Vec::new();
+        let mut dirs = Vec::new();
+        match std::fs::read_dir(&path) {
+            Ok(entries) => {
+                for entry in entries {
+                    let Ok(entry) = entry else {
+                        found.errors.push(path.clone());
+                        continue;
+                    };
+                    let child = entry.path();
+                    match entry.metadata() {
+                        Ok(m) if m.file_type().is_symlink() => {}
+                        Ok(m) if m.is_dir() => dirs.push((child, m.modified().ok())),
+                        Ok(m) => files.push(leaf(child, &m, found)),
+                        Err(_) => found.errors.push(child),
+                    }
+                }
+            }
+            Err(_) => found.errors.push(path.clone()),
+        }
+
+        let places = self.progress.listed(
+            place,
+            &files,
+            dirs.iter().map(|(p, _)| p.as_path()),
+            &self.weights,
+        );
+        let sub: Vec<(Node, Found)> = dirs
+            .into_par_iter()
+            .zip(places)
+            .map(|((p, m), place)| {
+                let mut sub_found = Found::default();
+                (self.dir(p, m, &place, &mut sub_found), sub_found)
+            })
+            .collect();
+
+        let mut children = files;
+        for (node, sub_found) in sub {
+            children.push(node);
+            found.extend(sub_found);
+        }
+        children.sort_by_key(|c| std::cmp::Reverse(c.size));
+
+        let node = Node {
+            size: children.iter().map(|c| c.size).sum(),
+            file_count: children.iter().map(|c| c.file_count).sum(),
+            latest_modified: children
+                .iter()
+                .filter_map(|c| c.latest_modified)
+                .chain(modified)
+                .max(),
+            path,
+            is_dir: true,
+            children,
+        };
+        (self.on_dir)(&node);
+        node
+    }
 }
 
 fn leaf(path: PathBuf, meta: &std::fs::Metadata, found: &mut Found) -> Node {
@@ -171,59 +288,6 @@ fn count_links_once(node: &mut Node, others: &HashSet<PathBuf>) -> u64 {
         .sum();
     node.children.sort_by_key(|c| std::cmp::Reverse(c.size));
     node.size
-}
-
-fn scan_dir(path: PathBuf, modified: Option<SystemTime>, found: &mut Found) -> Node {
-    use rayon::iter::{IntoParallelIterator, ParallelIterator};
-
-    let mut files = Vec::new();
-    let mut dirs = Vec::new();
-    match std::fs::read_dir(&path) {
-        Ok(entries) => {
-            for entry in entries {
-                let Ok(entry) = entry else {
-                    found.errors.push(path.clone());
-                    continue;
-                };
-                let child = entry.path();
-                match entry.metadata() {
-                    Ok(m) if m.file_type().is_symlink() => {}
-                    Ok(m) if m.is_dir() => dirs.push((child, m.modified().ok())),
-                    Ok(m) => files.push(leaf(child, &m, found)),
-                    Err(_) => found.errors.push(child),
-                }
-            }
-        }
-        Err(_) => found.errors.push(path.clone()),
-    }
-
-    let sub: Vec<(Node, Found)> = dirs
-        .into_par_iter()
-        .map(|(p, m)| {
-            let mut sub_found = Found::default();
-            (scan_dir(p, m, &mut sub_found), sub_found)
-        })
-        .collect();
-
-    let mut children = files;
-    for (node, sub_found) in sub {
-        children.push(node);
-        found.extend(sub_found);
-    }
-    children.sort_by_key(|c| std::cmp::Reverse(c.size));
-
-    Node {
-        size: children.iter().map(|c| c.size).sum(),
-        file_count: children.iter().map(|c| c.file_count).sum(),
-        latest_modified: children
-            .iter()
-            .filter_map(|c| c.latest_modified)
-            .chain(modified)
-            .max(),
-        path,
-        is_dir: true,
-        children,
-    }
 }
 
 #[cfg(test)]

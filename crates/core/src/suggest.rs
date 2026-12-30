@@ -1,11 +1,12 @@
 //! Turns a scanned tree and a rule set into explained suggestions.
 
 use std::path::PathBuf;
+use std::sync::{Mutex, PoisonError};
 use std::time::SystemTime;
 
 use serde::Serialize;
 
-use crate::rules::{Category, RuleSet, Safety};
+use crate::rules::{Category, Rule, RuleSet, Safety};
 use crate::scan::Node;
 
 const SECS_PER_DAY: u64 = 24 * 60 * 60;
@@ -52,22 +53,7 @@ pub fn suggest(root: &Node, rules: &RuleSet, now: SystemTime) -> Vec<Suggestion>
 
 fn collect(node: &Node, rules: &RuleSet, now: SystemTime, out: &mut Vec<Suggestion>) {
     if let Some(rule) = rules.match_node(node) {
-        out.push(Suggestion {
-            path: node.path.clone(),
-            size: node.size,
-            file_count: node.file_count,
-            idle_days: node
-                .latest_modified
-                .and_then(|t| now.duration_since(t).ok())
-                .map(|d| d.as_secs() / SECS_PER_DAY),
-            rule_id: rule.id.clone(),
-            rule_name: rule.name.clone(),
-            category: rule.category,
-            safety: rule.safety,
-            regenerable: rule.regenerable,
-            reason: rule.reason.clone(),
-            how_to_clean: rule.how_to_clean.clone(),
-        });
+        out.push(suggestion(node, rule, now));
         return;
     }
     for child in &node.children {
@@ -75,11 +61,75 @@ fn collect(node: &Node, rules: &RuleSet, now: SystemTime, out: &mut Vec<Suggesti
     }
 }
 
+fn suggestion(node: &Node, rule: &Rule, now: SystemTime) -> Suggestion {
+    Suggestion {
+        path: node.path.clone(),
+        size: node.size,
+        file_count: node.file_count,
+        idle_days: node
+            .latest_modified
+            .and_then(|t| now.duration_since(t).ok())
+            .map(|d| d.as_secs() / SECS_PER_DAY),
+        rule_id: rule.id.clone(),
+        rule_name: rule.name.clone(),
+        category: rule.category,
+        safety: rule.safety,
+        regenerable: rule.regenerable,
+        reason: rule.reason.clone(),
+        how_to_clean: rule.how_to_clean.clone(),
+    }
+}
+
+/// Suggestions gathered while a scan runs, for showing them early.
+/// [`suggest`] on the finished tree gives the final list.
+#[derive(Debug, Default)]
+pub struct LiveSuggestions {
+    found: Mutex<Vec<Suggestion>>,
+}
+
+impl LiveSuggestions {
+    /// Checks a directory that was just scanned, and the files in it. Call
+    /// it for every directory, from
+    /// [`scan_with`](crate::scan::scan_with)'s `on_dir`.
+    pub fn offer(&self, dir: &Node, rules: &RuleSet, now: SystemTime) {
+        if let Some(rule) = rules.match_node(dir) {
+            let new = suggestion(dir, rule, now);
+            let mut found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
+            // Matches inside a match are not counted twice.
+            found.retain(|s| !s.path.starts_with(&dir.path));
+            found.push(new);
+            drop(found);
+            return;
+        }
+        for file in dir.children.iter().filter(|c| !c.is_dir) {
+            if let Some(rule) = rules.match_node(file) {
+                let new = suggestion(file, rule, now);
+                self.found
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(new);
+            }
+        }
+    }
+
+    /// What was found so far, largest first.
+    pub fn list(&self) -> Vec<Suggestion> {
+        let mut found = self
+            .found
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        found.sort_by_key(|s| std::cmp::Reverse(s.size));
+        found
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::progress::Progress;
     use crate::rules::{Env, builtin_rules};
-    use crate::scan::scan;
+    use crate::scan::{scan, scan_with};
     use std::fs;
     use std::path::Path;
     use std::time::Duration;
@@ -128,6 +178,25 @@ mod tests {
             ]
         );
         assert!(found.iter().all(|s| s.regenerable), "{found:?}");
+    }
+
+    #[test]
+    fn suggestions_gathered_during_a_scan_match_the_final_ones() {
+        let dir = project_tree();
+        let rules = RuleSet::new(builtin_rules(), &Env::default());
+        let now = SystemTime::now();
+        let live = LiveSuggestions::default();
+
+        let tree = scan_with(dir.path(), &Progress::default(), &|d| {
+            live.offer(d, &rules, now);
+        })
+        .unwrap()
+        .root;
+
+        let paths = |list: Vec<Suggestion>| -> Vec<_> {
+            list.into_iter().map(|s| (s.path, s.size)).collect()
+        };
+        assert_eq!(paths(live.list()), paths(suggest(&tree, &rules, now)));
     }
 
     #[test]

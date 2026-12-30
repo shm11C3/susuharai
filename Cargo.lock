@@ -4455,6 +4455,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "susuharai-core",
+ "tempfile",
 ]
 
 [[package]]

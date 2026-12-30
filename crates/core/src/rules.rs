@@ -231,13 +231,19 @@ impl Env {
 pub struct RuleSet {
     rules: Vec<(Rule, Vec<PathBuf>)>,
     home: Option<PathBuf>,
+    /// Rules that can match an entry with a given name (see [`name_key`]),
+    /// as indices into `rules`. Trees have millions of entries, so only
+    /// these few rules are tried on each.
+    by_name: HashMap<String, Vec<usize>>,
+    /// The same for rules on file extensions, by extension.
+    by_extension: HashMap<String, Vec<usize>>,
 }
 
 impl RuleSet {
     /// Resolves the paths of `rules` with `env`. Rules are tried in order,
     /// so earlier rules take precedence.
     pub fn new(rules: Vec<Rule>, env: &Env) -> Self {
-        let rules = rules
+        let rules: Vec<(Rule, Vec<PathBuf>)> = rules
             .into_iter()
             .map(|rule| {
                 let paths = rule
@@ -249,9 +255,24 @@ impl RuleSet {
                 (rule, paths)
             })
             .collect();
+
+        let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_extension: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, (rule, paths)) in rules.iter().enumerate() {
+            let suffixes = rule.matcher.suffix.iter().map(Path::new);
+            for path in paths.iter().map(PathBuf::as_path).chain(suffixes) {
+                let name = normal_components(path).pop().unwrap_or_default();
+                by_name.entry(name_key(&name)).or_default().push(i);
+            }
+            for ext in &rule.matcher.extension {
+                by_extension.entry(name_key(ext)).or_default().push(i);
+            }
+        }
         Self {
             rules,
             home: env.home.clone(),
+            by_name,
+            by_extension,
         }
     }
 
@@ -262,10 +283,30 @@ impl RuleSet {
 
     /// The first rule that matches `node`, if any.
     pub fn match_node(&self, node: &Node) -> Option<&Rule> {
-        self.rules
-            .iter()
-            .find(|(rule, paths)| matches(rule, paths, self.home.as_deref(), node))
-            .map(|(rule, _)| rule)
+        let Some(name) = node.path.file_name() else {
+            // A drive root, or a path ending in `..`: too rare to index.
+            return self
+                .rules
+                .iter()
+                .find(|(rule, paths)| matches(rule, paths, self.home.as_deref(), node))
+                .map(|(rule, _)| rule);
+        };
+        let named = self.by_name.get(&name_key(&name.to_string_lossy()));
+        let typed = node
+            .path
+            .extension()
+            .and_then(|ext| self.by_extension.get(&name_key(&ext.to_string_lossy())));
+        // The lowest index is the rule that comes first.
+        named
+            .into_iter()
+            .chain(typed)
+            .flatten()
+            .filter(|&&i| {
+                let (rule, paths) = &self.rules[i];
+                matches(rule, paths, self.home.as_deref(), node)
+            })
+            .min()
+            .map(|&i| &self.rules[i].0)
     }
 }
 
@@ -363,17 +404,21 @@ pub(crate) fn path_starts_with(path: &Path, prefix: &Path) -> bool {
 /// for use as a key.
 pub(crate) fn path_key(path: &Path) -> String {
     let parts = normal_components(path);
-    let key = parts.join("/");
-    if cfg!(any(windows, target_os = "macos")) {
-        key.to_ascii_lowercase()
-    } else {
-        key
-    }
+    name_key(&parts.join("/"))
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
     let (a, b) = (normal_components(a), normal_components(b));
     a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| eq_name(x, y))
+}
+
+/// A string that is equal for two names exactly when [`eq_name`] holds.
+fn name_key(name: &str) -> String {
+    if cfg!(any(windows, target_os = "macos")) {
+        name.to_ascii_lowercase()
+    } else {
+        name.to_owned()
+    }
 }
 
 /// File names compare case-insensitively on Windows and macOS defaults.
@@ -433,6 +478,47 @@ mod tests {
 
         assert_eq!(rules[0].id, "mine");
         assert_eq!(rules.len(), builtin_rules().len() + 1);
+    }
+
+    #[test]
+    fn the_first_matching_rule_wins_whatever_it_matches_on() {
+        let rule = |id: &str, matcher: Matcher| Rule {
+            id: id.to_owned(),
+            matcher,
+            ..builtin_rules().remove(0)
+        };
+        let by_path = rule(
+            "path",
+            Matcher {
+                paths: vec!["/r/x/../disk.vhdx".to_owned()],
+                ..Matcher::default()
+            },
+        );
+        let by_extension = rule(
+            "extension",
+            Matcher {
+                extension: vec!["vhdx".to_owned()],
+                ..Matcher::default()
+            },
+        );
+        let node = Node {
+            is_dir: false,
+            ..dir_node(PathBuf::from("/r/disk.vhdx"), 1)
+        };
+        let first = |rules: Vec<Rule>| {
+            RuleSet::new(rules, &Env::default())
+                .match_node(&node)
+                .map(|r| r.id.clone())
+        };
+
+        assert_eq!(
+            first(vec![by_path.clone(), by_extension.clone()]).as_deref(),
+            Some("path")
+        );
+        assert_eq!(
+            first(vec![by_extension, by_path]).as_deref(),
+            Some("extension")
+        );
     }
 
     #[test]

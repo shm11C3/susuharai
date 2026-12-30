@@ -56,6 +56,11 @@ deleted, as a label and a green bar along its bottom edge. Click a folder to
 zoom in, use the breadcrumbs or **Up** to go back, and click a suggestion in
 the side panel to jump to it.
 
+While a scan runs, the window shows an estimated percentage, and the treemap
+and the suggestions fill in as folders are read. You can already look around;
+selecting and deleting start when the scan is done, because sizes can still
+change until then.
+
 To clean, tick the suggestions you want gone (`safe` ones start ticked;
 `danger` ones cannot be ticked) and press **Delete …**. A dialog lists
 exactly what will be deleted before anything happens. Items are deleted
